@@ -4,6 +4,9 @@ import type { ChatResult, ChatStreamEvent } from '../src/services/chat'
 
 const result: ChatResult = {
   conversationId: 'conv-1',
+  messageId: 'message-1',
+  actions: [],
+  usageEstimated: false,
   answer: 'hello world',
   citations: [
     { chunkId: 'c1', documentId: 'd1', documentName: 'doc', knowledgeBaseId: 'kb1', kbName: 'KB', similarity: 0.9 },
@@ -42,7 +45,7 @@ describe('non-streaming serializers', () => {
 })
 
 const events: ChatStreamEvent[] = [
-  { type: 'meta', conversationId: 'conv-1', citations: result.citations, model: 'agent-model' },
+  { type: 'meta', conversationId: 'conv-1', messageId: result.messageId, citations: result.citations, model: 'agent-model' },
   { type: 'token', text: 'hel' },
   { type: 'token', text: 'lo' },
   { type: 'done', result },
@@ -79,6 +82,8 @@ describe('streaming serializers', () => {
     expect(frames[1].data).toBe('hel')
     const done = JSON.parse(frames.at(-1)!.data)
     expect(done.answer).toBe('hello world')
+    expect(done.messageId).toBe('message-1')
+    expect(done.citations).toEqual(result.citations)
     expect(done.usage).toEqual({ inputTokens: 10, outputTokens: 5 })
   })
 })

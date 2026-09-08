@@ -51,6 +51,7 @@ const oaiBodySchema = z
     messages: z.array(oaiMessageSchema).min(1),
     stream: z.boolean().optional(),
     user: z.string().min(1).optional(),
+    timezone: z.string().max(100).optional(),
     max_tokens: z.number().int().positive().max(32_000).optional(),
     max_completion_tokens: z.number().int().positive().max(32_000).optional(),
     temperature: z.number().min(0).max(2).optional(),
@@ -148,6 +149,7 @@ openaiRoute.post('/v1/chat/completions', async (c) => {
     agent,
     endUserId,
     message,
+    timezone: body.timezone,
     historyOverride,
     ...(maxTokens ? { maxTokens } : {}),
     ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
@@ -173,8 +175,10 @@ openaiRoute.post('/v1/chat/completions', async (c) => {
       includeUsage: !!body.stream_options?.include_usage,
     })
     return streamSSE(c, async (sse) => {
+      const controller = new AbortController()
+      sse.onAbort(() => controller.abort())
       try {
-        for await (const ev of streamPrepared(prepared, runOpts)) {
+        for await (const ev of streamPrepared(prepared, { ...runOpts, signal: controller.signal })) {
           for (const frame of ser.frames(ev)) await sse.writeSSE(frame)
         }
       } catch (err) {
@@ -185,6 +189,6 @@ openaiRoute.post('/v1/chat/completions', async (c) => {
     })
   }
 
-  const result = await runPrepared(prepared, runOpts)
+  const result = await runPrepared(prepared, { ...runOpts, signal: c.req.raw.signal })
   return c.json(serializeResult(result, 'openai', body.model) as object)
 })

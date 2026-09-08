@@ -28,6 +28,9 @@ import { channelsRoute } from './routes/channels'
 import { startTelegramPolling, stopTelegramPolling } from './services/telegram-polling'
 import { memoriesRoute } from './routes/memories'
 import { usersRoute } from './routes/users'
+import { startLearningPublisher, stopLearningPublisher } from './services/learning'
+import { startLearningJobs, stopLearningJobs, learningJobMetrics } from './services/learning-jobs'
+import { learningJobsRoute } from './routes/learning-jobs'
 
 export const app = new Hono<AppEnv>()
 
@@ -73,6 +76,7 @@ app.get('/metrics', async (c) => {
   const provided = c.req.header('x-admin-token')
   if (!env.ADMIN_TOKEN || provided !== env.ADMIN_TOKEN) return c.json({ error: 'not found' }, 404)
   const queues = await queueMetrics().catch(() => ({ enabled: 0, scrape_error: 1 }))
+  Object.assign(queues, await learningJobMetrics())
   const queueText = Object.entries(queues).map(([name, value]) => `riwaq_queue_${name} ${value}`).join('\n')
   return c.text(`${operationalMetrics()}${queueText}\n`, 200, { 'Content-Type': 'text/plain; version=0.0.4' })
 })
@@ -92,6 +96,7 @@ app.route('/', remindersRoute)
 app.route('/', channelsRoute)
 app.route('/', memoriesRoute)
 app.route('/', usersRoute)
+app.route('/', learningJobsRoute)
 
 // Map a thrown error to an HTTP status. ChatError carries its own; provider SDK
 // errors expose a numeric `status`; a Postgres UUID cast error is a client 400;
@@ -120,6 +125,8 @@ async function main() {
 
   // Durable job workers (no-op unless REDIS_URL is set).
   startWorkers()
+  startLearningPublisher()
+  startLearningJobs()
   console.log(`[riwaq] durable jobs: ${redisEnabled ? 'DragonflyDB/Redis' : 'in-process fallback'}`)
 
   // Telegram uses outbound long polling: no public URL, reverse proxy, or extra
@@ -163,10 +170,16 @@ async function main() {
     } finally {
       if (forceTimer) clearTimeout(forceTimer)
     }
-    // Stop inbound pollers, then workers (finish in-flight jobs), then DB/Redis.
-    stopReminderScheduler()
-    await stopTelegramPolling().catch((err) => console.error('[riwaq] error stopping Telegram polling', err))
-    await closeQueues().catch((err) => console.error('[riwaq] error closing queues', err))
+    // Stop claiming work immediately. Bound worker draining too: unfinished work
+    // has durable leases and resumes after expiry on the next healthy process.
+    let workerDeadline: NodeJS.Timeout | undefined
+    try {
+      await Promise.race([
+        Promise.all([stopReminderScheduler(), stopLearningPublisher(), stopLearningJobs(), stopTelegramPolling(), closeQueues()]),
+        new Promise<never>((_, reject) => { workerDeadline = setTimeout(() => reject(new Error('Worker shutdown deadline exceeded; unfinished jobs remain recoverable')), env.SHUTDOWN_TIMEOUT_MS) }),
+      ])
+    } catch (err) { console.error('[riwaq] worker shutdown', err) }
+    finally { if (workerDeadline) clearTimeout(workerDeadline) }
     try {
       await sql.end({ timeout: 5 })
     } catch (err) {

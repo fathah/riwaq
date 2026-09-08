@@ -1,4 +1,7 @@
 import { z } from 'zod'
+import { loadProjectEnv } from './lib/load-env.js'
+
+loadProjectEnv()
 
 const schema = z.object({
   DATABASE_URL: z.string().url(),
@@ -117,6 +120,8 @@ const schema = z.object({
   HISTORY_CHAR_BUDGET: z.coerce.number().int().positive().default(8_000),
   // Bound long-term memory rows per (agent, end user) so memory can't grow forever.
   MEMORY_MAX_PER_USER: z.coerce.number().int().positive().default(500),
+  AGENT_TOOLS_ENABLED: z.enum(['0', '1', 'true', 'false']).default('1').transform(v => v === '1' || v === 'true'),
+  AGENT_MAX_TOOL_ROUNDS: z.coerce.number().int().min(1).max(8).default(4),
 
   // --- Self-learning ---
   // An up-voted question this cosine-similar to an existing learned-answer
@@ -137,11 +142,13 @@ const schema = z.object({
   REMINDER_BATCH: z.coerce.number().int().positive().default(50),
   REMINDER_MAX_ATTEMPTS: z.coerce.number().int().positive().default(5),
   REMINDER_WEBHOOK_TIMEOUT_MS: z.coerce.number().int().positive().default(10_000),
+  // Renewed while working; an abandoned claim is reclaimed after this duration.
+  REMINDER_CLAIM_LEASE_MS: z.coerce.number().int().min(1000).default(300_000),
   // Auto-create reminders from dated commitments the LLM detects in conversations.
-  // Adds one cheap LLM call per chat turn — set to 0 to disable.
+  // Opt-in: adds one LLM call per turn. Explicit chat tools are the default.
   REMINDER_AUTO_EXTRACT: z
     .enum(['0', '1', 'true', 'false'])
-    .default('1')
+    .default('0')
     .transform((v) => v === '1' || v === 'true'),
   // Guardrails for auto-extracted reminders: bound how far out and how many per user.
   REMINDER_MAX_HORIZON_DAYS: z.coerce.number().int().positive().default(1825), // ~5y

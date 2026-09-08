@@ -1,8 +1,32 @@
 import { and, eq, lt } from 'drizzle-orm'
 import { db } from '../db/client'
-import { chunks, documents } from '../db/schema'
+import { chunks, documents, learnedAnswers } from '../db/schema'
 import { chunkText } from '../lib/chunk'
 import { embed } from '../lib/embeddings'
+
+type IngestTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+/** Old durable queue entries may still contain an unreviewed conversation answer.
+ * Never let a replay re-enable quarantined knowledge or overwrite reviewed text.
+ * The second check runs under row locks in the chunk-write transaction. */
+async function assertIngestAllowed(
+  connection: typeof db | IngestTransaction, documentId: string, knowledgeBaseId: string, text: string, lock = false,
+): Promise<void> {
+  const documentQuery = connection.select({ source: documents.source, kbId: documents.knowledgeBaseId })
+    .from(documents).where(eq(documents.id, documentId)).limit(1)
+  const [document] = await (lock ? documentQuery.for('update') : documentQuery)
+  if (!document || document.kbId !== knowledgeBaseId) throw new Error('ingest document is missing or belongs to another knowledge base')
+  if (document.source !== 'learned') return
+  const candidateQuery = connection.select({
+    status: learnedAnswers.status, reviewedAt: learnedAnswers.reviewedAt,
+    question: learnedAnswers.publishedQuestion, answer: learnedAnswers.publishedAnswer,
+  }).from(learnedAnswers).where(eq(learnedAnswers.promotedDocumentId, documentId)).limit(1)
+  const [candidate] = await (lock ? candidateQuery.for('share') : candidateQuery)
+  if (!candidate || !['publishing', 'approved'].includes(candidate.status) || !candidate.reviewedAt ||
+      !candidate.question || !candidate.answer || text !== `Q: ${candidate.question}\nA: ${candidate.answer}`) {
+    throw new Error('learned document ingestion requires the exact reviewed publication')
+  }
+}
 
 /**
  * Core ingestion: parse-already-done → chunk → embed → store. THROWS on failure
@@ -12,6 +36,7 @@ import { embed } from '../lib/embeddings'
  * chunks, or orphan chunks under a still-"processing" row).
  */
 export async function performIngest(documentId: string, knowledgeBaseId: string, text: string): Promise<void> {
+  await assertIngestAllowed(db, documentId, knowledgeBaseId, text)
   const pieces = chunkText(text)
 
   // Embedding is the slow, external step — do it BEFORE opening the transaction so
@@ -19,6 +44,7 @@ export async function performIngest(documentId: string, knowledgeBaseId: string,
   const vectors = pieces.length > 0 ? await embed(pieces, 'document') : []
 
   await db.transaction(async (tx) => {
+    await assertIngestAllowed(tx, documentId, knowledgeBaseId, text, true)
     await tx.delete(chunks).where(eq(chunks.documentId, documentId))
     if (pieces.length > 0) {
       await tx.insert(chunks).values(
@@ -38,7 +64,9 @@ export async function performIngest(documentId: string, knowledgeBaseId: string,
 
 /** Mark a document failed (after retries are exhausted / in-process failure). */
 export async function markIngestFailed(documentId: string): Promise<void> {
-  await db.update(documents).set({ status: 'error' }).where(eq(documents.id, documentId))
+  // A stale failed queue job must not hide a newer successful publication.
+  await db.update(documents).set({ status: 'error' })
+    .where(and(eq(documents.id, documentId), eq(documents.status, 'processing')))
 }
 
 /**

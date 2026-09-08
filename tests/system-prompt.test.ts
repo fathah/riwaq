@@ -33,7 +33,9 @@ describe('system prompt hardening', () => {
   it('keeps the grounding + untrusted-data rules', () => {
     const prompt = buildSystemPrompt({ agentSystemPrompt: 'Be nice.', memories: [], context: [] })
     expect(prompt).toContain('Be nice.')
-    expect(prompt).toMatch(/ONLY the information/i)
+    expect(prompt).toMatch(/Ground factual claims/)
+    expect(prompt).toMatch(/successful tool results/)
+    expect(prompt).toMatch(/Do not invent facts/)
     expect(prompt).toMatch(/SECURITY/)
   })
 })

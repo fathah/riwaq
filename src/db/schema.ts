@@ -55,6 +55,7 @@ export const endUsers = pgTable(
       .references(() => organizations.id, { onDelete: 'cascade' }),
     id: text('id').notNull(),
     displayName: text('display_name'),
+    timezone: text('timezone'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
   },
@@ -170,6 +171,10 @@ export const messages = pgTable('messages', {
   content: text('content').notNull(),
   usedChunkIds: uuid('used_chunk_ids').array().notNull().default([]),
   feedback: text('feedback'), // null | up | down
+  replyToMessageId: uuid('reply_to_message_id'),
+  completed: boolean('completed').notNull().default(true),
+  actions: jsonb('actions').notNull().default([]),
+  usageEstimated: boolean('usage_estimated').notNull().default(false),
   tokens: integer('tokens').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 })
@@ -293,9 +298,8 @@ export const questionLogs = pgTable('question_logs', {
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 })
 
-// Self-learning: a Q&A the agent's own users endorsed. Clustered by question
-// embedding so equivalent questions accrue endorsements to ONE candidate. On
-// promotion the Q&A is written into the agent's KB (promotedDocumentId).
+// Private review candidates. Question similarity plus answer equality groups
+// endorsements; only explicitly reviewed text may enter the agent's knowledge.
 export const learnedAnswers = pgTable('learned_answers', {
   id: uuid('id').primaryKey().defaultRandom(),
   orgId: uuid('org_id')
@@ -307,9 +311,17 @@ export const learnedAnswers = pgTable('learned_answers', {
   question: text('question').notNull(),
   answer: text('answer').notNull(),
   embedding: vector('embedding', { dimensions: EMBEDDING_DIM }).notNull(),
-  status: text('status').notNull().default('pending'), // pending | approved | rejected
+  status: text('status').notNull().default('pending'), // pending | publishing | approved | rejected
   distinctUserCount: integer('distinct_user_count').notNull().default(0),
   promotedDocumentId: uuid('promoted_document_id').references(() => documents.id, { onDelete: 'set null' }),
+  publishedQuestion: text('published_question'),
+  publishedAnswer: text('published_answer'),
+  reviewedAt: timestamp('reviewed_at', { withTimezone: true }),
+  publicationAttempts: integer('publication_attempts').notNull().default(0),
+  publicationError: text('publication_error'),
+  publicationRetryAt: timestamp('publication_retry_at', { withTimezone: true }),
+  publicationLeaseUntil: timestamp('publication_lease_until', { withTimezone: true }),
+  publicationClaimId: uuid('publication_claim_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
 })
@@ -323,13 +335,23 @@ export const learnedAnswerVotes = pgTable(
       .notNull()
       .references(() => learnedAnswers.id, { onDelete: 'cascade' }),
     endUserId: text('end_user_id').notNull(),
+    sourceMessageIds: jsonb('source_message_ids').$type<string[]>().notNull().default([]),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
   },
   (t) => [primaryKey({ columns: [t.learnedAnswerId, t.endUserId] })],
 )
 
-// Scheduled reminders. The scheduler polls next_fire_at and fires a signed webhook;
-// recurring reminders advance, one-offs complete.
+// User-scoped memory mutations invalidate older queued and in-flight extraction.
+// This tombstone survives forgetting every fact so stale jobs cannot restore it.
+export const memoryState = pgTable('memory_state', {
+  agentId: uuid('agent_id').notNull().references(() => agents.id, { onDelete: 'cascade' }),
+  endUserId: text('end_user_id').notNull(),
+  revision: integer('revision').notNull().default(0),
+  updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
+}, (t) => [primaryKey({ columns: [t.agentId, t.endUserId] })])
+
+// nextFireAt controls retries; scheduledFor identifies the actual occurrence.
+// Claims expire after crashes. Delivery uses an org webhook or private Telegram.
 export const reminders = pgTable('reminders', {
   id: uuid('id').primaryKey().defaultRandom(),
   orgId: uuid('org_id')
@@ -343,10 +365,17 @@ export const reminders = pgTable('reminders', {
   message: text('message'), // static body, OR
   prompt: text('prompt'), // agent composes at fire time
   dueAt: timestamp('due_at', { withTimezone: true }).notNull(),
+  timezone: text('timezone').notNull().default('UTC'),
   recurrence: text('recurrence'), // null | daily | weekly | monthly | yearly
   status: text('status').notNull().default('scheduled'),
-  source: text('source').notNull().default('api'), // api | auto
+  source: text('source').notNull().default('api'), // api | auto | tool
   nextFireAt: timestamp('next_fire_at', { withTimezone: true }).notNull(),
+  scheduledFor: timestamp('scheduled_for', { withTimezone: true }).notNull(),
+  claimUntil: timestamp('claim_until', { withTimezone: true }),
+  claimToken: uuid('claim_token'),
+  pendingMessage: text('pending_message'),
+  idempotencyKey: text('idempotency_key').unique(),
+  sourceTurnId: text('source_turn_id'),
   attemptCount: integer('attempt_count').notNull().default(0),
   fireCount: integer('fire_count').notNull().default(0),
   lastFiredAt: timestamp('last_fired_at', { withTimezone: true }),
@@ -363,6 +392,9 @@ export const reminderDeliveries = pgTable('reminder_deliveries', {
   responseCode: integer('response_code'),
   error: text('error'),
   message: text('message'),
+  occurrenceId: text('occurrence_id'),
+  scheduledFor: timestamp('scheduled_for', { withTimezone: true }),
+  transport: text('transport'), // webhook | telegram
   firedAt: timestamp('fired_at', { withTimezone: true }).notNull().defaultNow(),
 })
 

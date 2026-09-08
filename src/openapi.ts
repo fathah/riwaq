@@ -19,11 +19,11 @@ export const openApiDocument = {
   openapi: '3.1.0',
   info: {
     title: 'Riwaq API',
-    version: '1.5.0',
+    version: '1.6.0',
     description:
       'Multi-tenant AI agent infrastructure: RAG + per-agent memory + question analytics, ' +
-      'a per-org self-learning loop, scheduled reminders with signed webhooks, and an ' +
-      'OpenAI-compatible chat surface. Isolation by default; sharing by opt-in.',
+      'reviewed knowledge publication, scoped chat tools, recoverable reminders with webhook or private Telegram delivery, and an ' +
+      'OpenAI-compatible chat surface. Shared knowledge bases are readable by every agent in their organization.',
   },
   servers: [{ url: '/' }],
   tags: [
@@ -52,7 +52,7 @@ export const openApiDocument = {
         type: 'apiKey',
         in: 'header',
         name: 'X-End-User-Token',
-        description: 'Short-lived HMAC token signed by the org backend; required for chat in production.',
+        description: 'Short-lived HMAC token signed by the org backend; required for end-user chat and feedback in production.',
       },
       adminToken: {
         type: 'apiKey',
@@ -94,14 +94,27 @@ export const openApiDocument = {
         properties: {
           conversationId: { type: 'string', format: 'uuid', description: 'Resume an existing conversation.' },
           endUserId: { type: 'string', description: 'Required unless supplied by X-End-User-Token; ignored in production.' },
-          message: { type: 'string', minLength: 1 },
+          message: { type: 'string', minLength: 1, maxLength: 20000 },
+          timezone: { type: 'string', maxLength: 100, description: 'IANA timezone, e.g. Asia/Kolkata. Stored for this user; otherwise the stored timezone is used.' },
+        },
+      },
+      AgentAction: {
+        type: 'object', required: ['name', 'status', 'summary'],
+        properties: { name: { type: 'string' }, status: { type: 'string', enum: ['ok', 'error'] }, summary: { type: 'string' } },
+      },
+      AgentCapabilities: {
+        type: 'object', required: ['enabled', 'tools'],
+        properties: {
+          enabled: { type: 'boolean' },
+          tools: { type: 'array', items: { type: 'object', required: ['name', 'description'], properties: { name: { type: 'string' }, description: { type: 'string' } } } },
         },
       },
       NativeChatResult: {
         type: 'object',
-        required: ['conversationId', 'answer', 'citations', 'model', 'usage', 'finishReason'],
+        required: ['conversationId', 'messageId', 'answer', 'citations', 'model', 'usage', 'finishReason', 'actions', 'usageEstimated'],
         properties: {
           conversationId: { type: 'string', format: 'uuid' },
+          messageId: { type: 'string', format: 'uuid', description: 'Persisted assistant message ID to use for feedback.' },
           answer: { type: 'string' },
           citations: { type: 'array', items: { $ref: '#/components/schemas/Citation' } },
           model: { type: 'string' },
@@ -110,6 +123,8 @@ export const openApiDocument = {
             properties: { inputTokens: { type: 'integer' }, outputTokens: { type: 'integer' } },
           },
           finishReason: { type: 'string', enum: ['stop', 'length', 'tool_use', 'content_filter', 'other'] },
+          actions: { type: 'array', items: { $ref: '#/components/schemas/AgentAction' } },
+          usageEstimated: { type: 'boolean', description: 'True when any provider usage was unavailable and estimated; usage includes all tool-loop model rounds.' },
         },
       },
       CreateAgentRequest: {
@@ -165,8 +180,15 @@ export const openApiDocument = {
       LearningReport: {
         type: 'object',
         properties: {
+          retrievalCoverage: {
+            type: 'object', description: 'Retrieval similarity coverage, not answer correctness.',
+            properties: { totalQuestions: { type: 'integer' }, covered: { type: 'integer' }, uncovered: { type: 'integer' }, coverageRate: { type: ['number', 'null'] } },
+          },
+          feedback: { type: 'object', properties: { up: { type: 'integer' }, down: { type: 'integer' } } },
           coverage: {
             type: 'object',
+            deprecated: true,
+            description: 'Compatibility aliases for retrievalCoverage. answerRate is not factual accuracy.',
             properties: {
               totalQuestions: { type: 'integer' },
               answered: { type: 'integer' },
@@ -185,6 +207,7 @@ export const openApiDocument = {
             type: 'object',
             properties: {
               pending: { type: 'integer' },
+              publishing: { type: 'integer' },
               approved: { type: 'integer' },
               rejected: { type: 'integer' },
             },
@@ -197,22 +220,43 @@ export const openApiDocument = {
           id: { type: 'string', format: 'uuid' },
           question: { type: 'string' },
           answer: { type: 'string' },
-          status: { type: 'string', enum: ['pending', 'approved', 'rejected'] },
+          status: { type: 'string', enum: ['pending', 'publishing', 'approved', 'rejected'] },
           distinctUserCount: { type: 'integer' },
           promotedDocumentId: { type: ['string', 'null'], format: 'uuid' },
+          publishedQuestion: { type: ['string', 'null'] },
+          publishedAnswer: { type: ['string', 'null'] },
+          reviewedAt: { type: ['string', 'null'], format: 'date-time' },
+          publicationError: { type: ['string', 'null'] },
+          publicationAttempts: { type: 'integer' },
+          publicationRetryAt: { type: ['string', 'null'], format: 'date-time' },
+          createdAt: { type: 'string', format: 'date-time' },
+          updatedAt: { type: 'string', format: 'date-time' },
+        },
+      },
+      LearningJob: {
+        type: 'object', required: ['messageId', 'attempts', 'status', 'nextAttemptAt', 'lastError'],
+        description: 'Operator-visible background learning status; raw conversation payload is omitted.',
+        properties: {
+          messageId: { type: 'string', format: 'uuid' },
+          attempts: { type: 'integer' },
+          status: { type: 'string', enum: ['pending', 'processing', 'error', 'completed'] },
+          nextAttemptAt: { type: 'string', format: 'date-time' },
+          lastError: { type: ['string', 'null'] },
         },
       },
       CreateReminderRequest: {
         type: 'object',
         required: ['title', 'dueAt'],
-        description: 'Provide either `message` (static) or `prompt` (agent composes at fire time).',
+        description: 'Operator scheduling can precede delivery setup. Supply message or prompt; otherwise title is the message. Chat tools require a delivery route and explicit time.',
         properties: {
           title: { type: 'string', minLength: 1, maxLength: 200 },
           message: { type: 'string', maxLength: 4000 },
           prompt: { type: 'string', maxLength: 4000 },
-          dueAt: { type: 'string', format: 'date-time', description: 'Must be in the future.' },
+          dueAt: { type: 'string', description: 'Future ISO date/time with an offset, or local YYYY-MM-DDTHH:mm interpreted in timezone. The operator API accepts date-only as 09:00 local. Invalid dates and DST gaps are rejected.' },
+          timezone: { type: 'string', default: 'UTC', description: 'IANA timezone used for local input and recurring wall-clock time.' },
           recurrence: { type: ['string', 'null'], enum: ['daily', 'weekly', 'monthly', 'yearly', null] },
           endUserId: { type: 'string' },
+          idempotencyKey: { type: 'string', minLength: 1, maxLength: 200, description: 'Reusing this key for the same org, agent, and user returns the original reminder.' },
         },
       },
       Reminder: {
@@ -225,10 +269,15 @@ export const openApiDocument = {
           message: { type: ['string', 'null'] },
           prompt: { type: ['string', 'null'] },
           dueAt: { type: 'string', format: 'date-time' },
+          timezone: { type: 'string' },
           recurrence: { type: ['string', 'null'] },
           status: { type: 'string', enum: ['scheduled', 'firing', 'completed', 'error', 'cancelled'] },
-          source: { type: 'string', enum: ['api', 'auto'] },
-          nextFireAt: { type: 'string', format: 'date-time' },
+          source: { type: 'string', enum: ['api', 'auto', 'tool'] },
+          nextFireAt: { type: 'string', format: 'date-time', description: 'Scheduler retry time, which can differ from the occurrence time.' },
+          scheduledFor: { type: 'string', format: 'date-time', description: 'Current occurrence time, stable across retries.' },
+          claimUntil: { type: ['string', 'null'], format: 'date-time' },
+          attemptCount: { type: 'integer' },
+          sourceTurnId: { type: ['string', 'null'] },
           fireCount: { type: 'integer' },
           lastFiredAt: { type: ['string', 'null'], format: 'date-time' },
         },
@@ -241,6 +290,10 @@ export const openApiDocument = {
           status: { type: 'string', enum: ['ok', 'failed', 'skipped'] },
           responseCode: { type: ['integer', 'null'] },
           error: { type: ['string', 'null'] },
+          message: { type: ['string', 'null'] },
+          occurrenceId: { type: ['string', 'null'], description: 'Stable idempotency key for this reminder occurrence. Webhook receivers should deduplicate it.' },
+          scheduledFor: { type: ['string', 'null'], format: 'date-time' },
+          transport: { type: ['string', 'null'], enum: ['webhook', 'telegram', null] },
           firedAt: { type: 'string', format: 'date-time' },
         },
       },
@@ -320,10 +373,11 @@ export const openApiDocument = {
     '/organizations/learning': {
       put: {
         tags: ['Self-learning'],
-        summary: 'Set the distinct-user auto-promotion threshold (0 = operator approval only)',
+        summary: 'Deprecated compatibility setting; only 0 (explicit operator review) is accepted',
+        deprecated: true,
         security: [{ orgApiKey: [] }],
-        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['autoPromoteThreshold'], properties: { autoPromoteThreshold: { type: 'integer', minimum: 0 } } } } } },
-        responses: { '200': { description: 'Updated' } },
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['autoPromoteThreshold'], properties: { autoPromoteThreshold: { type: 'integer', const: 0 } } } } } },
+        responses: { '200': { description: 'Automatic publication disabled' }, '400': { description: 'Nonzero thresholds are not supported' } },
       },
     },
     '/organizations/webhook': {
@@ -491,12 +545,16 @@ export const openApiDocument = {
       delete: { tags: ['Knowledge'], summary: 'Delete a document (cascades to chunks)', security: [{ orgApiKey: [] }], parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'docId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'Deleted' }, '404': { description: 'Not found' } } },
     },
 
+    '/agents/{id}/capabilities': {
+      get: { tags: ['Agents'], summary: 'List enabled built-in tool capabilities for an agent', security: [{ orgApiKey: [] }], parameters: [agentIdParam], responses: { '200': { description: 'Capabilities', content: { 'application/json': { schema: { $ref: '#/components/schemas/AgentCapabilities' } } } }, '404': { description: 'Agent not found' } } },
+    },
+
     // --- Chat ---
     '/agents/{id}/chat': {
       post: {
         tags: ['Chat'],
         summary: 'Run the canonical Riwaq chat pipeline',
-        description: 'Add ?stream=1 for SSE (meta → token → done); add ?format=openai for the OpenAI projection.',
+        description: 'Add ?stream=1 for SSE: meta includes conversationId/messageId/citations/model; token carries text; done includes messageId/answer/citations/actions/usage/usageEstimated/finishReason. Final citations include sources found by knowledge-search tools. Add ?format=openai for the OpenAI projection. Interrupted answers are stored as incomplete and cannot receive feedback or enter learning.',
         security: [{ orgApiKey: [], endUserToken: [] }],
         parameters: [
           agentIdParam,
@@ -505,7 +563,7 @@ export const openApiDocument = {
         ],
         requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/NativeChatRequest' } } } },
         responses: {
-          '200': { description: 'Canonical chat result (or SSE stream)', content: { 'application/json': { schema: { $ref: '#/components/schemas/NativeChatResult' } } } },
+          '200': { description: 'Canonical chat result (or SSE stream)', content: { 'application/json': { schema: { $ref: '#/components/schemas/NativeChatResult' } }, 'text/event-stream': { schema: { type: 'string' } } } },
           '401': { description: 'Authentication failed' },
           '403': { description: 'Conversation belongs to another end user' },
           '404': { description: 'Agent or conversation not found' },
@@ -516,32 +574,48 @@ export const openApiDocument = {
     '/messages/{id}/feedback': {
       post: {
         tags: ['Chat'],
-        summary: 'Rate an assistant message (up feeds the self-learning loop; down flags a gap)',
-        security: [{ orgApiKey: [] }],
+        summary: 'Rate a completed assistant message belonging to the authenticated user',
+        description: 'Up creates an operator-only review signal; it never authorizes publication. Down retracts this message’s endorsement. End-user tokens are required in production except trusted admin-scoped console requests.',
+        security: [{ orgApiKey: [], endUserToken: [] }],
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
         requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['rating'], properties: { rating: { type: 'string', enum: ['up', 'down'] } } } } } },
-        responses: { '200': { description: 'Recorded' }, '404': { description: 'Message not found' } },
+        responses: { '200': { description: 'Recorded' }, '401': { description: 'Missing or invalid identity token' }, '404': { description: 'Owned message not found' }, '409': { description: 'Answer is incomplete' } },
       },
     },
 
     // --- Analytics + self-learning ---
+    '/agents/{id}/learning-jobs': {
+      get: { tags: ['Self-learning'], summary: 'List operator-visible background learning jobs', security: [{ orgApiKey: [] }], parameters: [agentIdParam, ...pageParams], responses: { '200': { description: 'Jobs without raw payloads', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/LearningJob' } } } } }, '403': { description: 'Operator access required; end-user-scoped requests are rejected' }, '404': { description: 'Agent not found' } } },
+    },
+    '/agents/{id}/learning-jobs/{messageId}/retry': {
+      post: { tags: ['Self-learning'], summary: 'Retry an unfinished background learning job after its lease expires', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'messageId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '202': { description: 'Queued for retry', content: { 'application/json': { schema: { type: 'object', required: ['ok', 'status'], properties: { ok: { type: 'boolean', const: true }, status: { type: 'string', const: 'pending' } } } } } }, '403': { description: 'Operator access required; end-user-scoped requests are rejected' }, '404': { description: 'No retryable job owned by this agent' } } },
+    },
     '/agents/{id}/analytics/top-questions': {
       get: { tags: ['Analytics'], summary: 'Most-asked topics (auto-clustered)', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'limit', in: 'query', required: false, schema: { type: 'integer', minimum: 1, maximum: 100 } }], responses: { '200': { description: 'Topics' } } },
     },
     '/agents/{id}/analytics/learning': {
-      get: { tags: ['Self-learning'], summary: 'Knowledge gaps, answer coverage, learned-answer pipeline', security: [{ orgApiKey: [] }], parameters: [agentIdParam], responses: { '200': { description: 'Learning report', content: { 'application/json': { schema: { $ref: '#/components/schemas/LearningReport' } } } } } },
+      get: { tags: ['Self-learning'], summary: 'Operator report: retrieval coverage, user feedback, gaps, and publication states', security: [{ orgApiKey: [] }], parameters: [agentIdParam], responses: { '200': { description: 'Learning report', content: { 'application/json': { schema: { $ref: '#/components/schemas/LearningReport' } } } }, '403': { description: 'End-user-scoped requests cannot access review data' } } },
     },
     '/agents/{id}/learned-answers': {
       get: {
         tags: ['Self-learning'],
-        summary: 'List learned-answer candidates (optionally by status)',
+        summary: 'List operator-only learned-answer review candidates (optionally by status)',
         security: [{ orgApiKey: [] }],
-        parameters: [agentIdParam, { name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'approved', 'rejected'] } }, ...pageParams],
+        parameters: [agentIdParam, { name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['pending', 'publishing', 'approved', 'rejected'] } }, ...pageParams],
         responses: { '200': { description: 'Candidates', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/LearnedAnswer' } } } } } },
       },
     },
     '/agents/{id}/learned-answers/{laId}/approve': {
-      post: { tags: ['Self-learning'], summary: 'Operator approval → promote into the KB', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'laId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'Promoted' }, '404': { description: 'No pending candidate' } } },
+      post: {
+        tags: ['Self-learning'], summary: 'Review exact sanitized text and request durable publication', security: [{ orgApiKey: [] }],
+        description: 'The reviewed question and answer become knowledge readable by all users of this agent. Remove private information before confirming. Returns publishing until ingestion succeeds.',
+        parameters: [agentIdParam, { name: 'laId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['question', 'answer', 'confirmShared'], properties: { question: { type: 'string', minLength: 1, maxLength: 20000 }, answer: { type: 'string', minLength: 1, maxLength: 20000 }, confirmShared: { type: 'boolean', const: true } } } } } },
+        responses: { '202': { description: 'Reviewed text saved; publishing asynchronously' }, '400': { description: 'Exact text and explicit sharing confirmation required' }, '403': { description: 'Operator access required' }, '404': { description: 'No pending candidate' } },
+      },
+    },
+    '/agents/{id}/learned-answers/{laId}/retry': {
+      post: { tags: ['Self-learning'], summary: 'Retry publication using previously reviewed content', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'laId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '202': { description: 'Publication scheduled' }, '403': { description: 'Operator access required' }, '409': { description: 'Not retryable or already in progress' } } },
     },
     '/agents/{id}/learned-answers/{laId}/reject': {
       post: { tags: ['Self-learning'], summary: 'Operator rejection (never re-clustered)', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'laId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'Rejected' }, '404': { description: 'No pending candidate' } } },
@@ -551,11 +625,11 @@ export const openApiDocument = {
     '/agents/{id}/reminders': {
       post: {
         tags: ['Reminders'],
-        summary: 'Schedule a reminder (fires a signed webhook at due time)',
+        summary: 'Schedule an operator-managed reminder for webhook or private Telegram delivery',
         security: [{ orgApiKey: [] }],
         parameters: [agentIdParam],
         requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/CreateReminderRequest' } } } },
-        responses: { '201': { description: 'Created', content: { 'application/json': { schema: { $ref: '#/components/schemas/Reminder' } } } }, '400': { description: 'Invalid (past dueAt, or no message/prompt)' }, '404': { description: 'Agent not found' } },
+        responses: { '201': { description: 'Created; delivery requires a configured destination when due', content: { 'application/json': { schema: { $ref: '#/components/schemas/Reminder' } } } }, '400': { description: 'Invalid date/time/timezone or active reminder cap reached' }, '404': { description: 'Agent not found' } },
       },
       get: { tags: ['Reminders'], summary: 'List reminders (optionally by status)', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'status', in: 'query', required: false, schema: { type: 'string', enum: ['scheduled', 'firing', 'completed', 'error', 'cancelled'] } }, ...pageParams], responses: { '200': { description: 'Reminders', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/Reminder' } } } } } } },
     },
@@ -566,15 +640,18 @@ export const openApiDocument = {
     '/agents/{id}/reminders/{rid}/deliveries': {
       get: { tags: ['Reminders'], summary: 'Delivery audit trail for a reminder', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'rid', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, ...pageParams], responses: { '200': { description: 'Deliveries', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/ReminderDelivery' } } } } } } },
     },
+    '/agents/{id}/reminders/{rid}/retry': {
+      post: { tags: ['Reminders'], summary: 'Retry an error or abandoned firing reminder', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'rid', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'Scheduled for retry; original occurrence identity retained' }, '404': { description: 'No failed or abandoned reminder' } } },
+    },
 
     // --- OpenAI-compatible ---
     '/v1/chat/completions': {
       post: {
         tags: ['OpenAI-compatible'],
         summary: 'OpenAI-compatible chat completions',
-        description: 'model = agent id or name. Client system messages are ignored; history is client-owned. stream:true emits chat.completion.chunk frames ending in [DONE].',
+        description: 'model = agent id or name. Client system messages are ignored; history is client-owned. Built-in tools execute server-side. riwaq contains conversationId, messageId, citations, actions, usageEstimated. stream:true emits chat.completion.chunk frames ending in [DONE], with riwaq on the final frame.',
         security: [{ orgApiKey: [], endUserToken: [] }],
-        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['model', 'messages'], properties: { model: { type: 'string' }, messages: { type: 'array' }, stream: { type: 'boolean' }, user: { type: 'string' }, max_tokens: { type: 'integer' }, max_completion_tokens: { type: 'integer' }, temperature: { type: 'number' }, stream_options: { type: 'object' } } } } } },
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['model', 'messages'], properties: { model: { type: 'string' }, messages: { type: 'array' }, stream: { type: 'boolean' }, user: { type: 'string' }, timezone: { type: 'string', maxLength: 100, description: 'Riwaq extension: IANA timezone for this user.' }, max_tokens: { type: 'integer' }, max_completion_tokens: { type: 'integer' }, temperature: { type: 'number' }, stream_options: { type: 'object' } } } } } },
         responses: {
           '200': { description: 'chat.completion (or SSE stream)' },
           '400': { description: 'Invalid request', content: { 'application/json': { schema: { $ref: '#/components/schemas/OpenAIError' } } } },

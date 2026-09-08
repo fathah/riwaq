@@ -26,23 +26,19 @@ function toOpenAIFinish(r: FinishReason): string {
 
 // ---- non-streaming ----
 
-type NativeBody = {
-  conversationId: string
-  answer: string
-  citations: Citation[]
-  model: string
-  usage: { inputTokens: number; outputTokens: number }
-  finishReason: FinishReason
-}
+type NativeBody = ChatResult
 
 function toNative(r: ChatResult): NativeBody {
   return {
     conversationId: r.conversationId,
+    messageId: r.messageId,
     answer: r.answer,
     citations: r.citations,
     model: r.model,
     usage: r.usage,
     finishReason: r.finishReason,
+    actions: r.actions,
+    usageEstimated: r.usageEstimated,
   }
 }
 
@@ -61,7 +57,7 @@ function toOpenAICompletion(r: ChatResult, requestedModel: string) {
       total_tokens: r.usage.inputTokens + r.usage.outputTokens,
     },
     // Non-standard extension; OpenAI clients ignore unknown keys.
-    riwaq: { conversationId: r.conversationId, citations: r.citations },
+    riwaq: { conversationId: r.conversationId, messageId: r.messageId, citations: r.citations, actions: r.actions, usageEstimated: r.usageEstimated },
   }
 }
 
@@ -85,7 +81,7 @@ export function createStreamSerializer(
       frames: (ev) => {
         switch (ev.type) {
           case 'meta':
-            return [{ event: 'meta', data: JSON.stringify({ conversationId: ev.conversationId, citations: ev.citations, model: ev.model }) }]
+            return [{ event: 'meta', data: JSON.stringify({ conversationId: ev.conversationId, messageId: ev.messageId, citations: ev.citations, model: ev.model }) }]
           case 'token':
             return [{ event: 'token', data: ev.text }]
           case 'done':
@@ -94,6 +90,10 @@ export function createStreamSerializer(
                 event: 'done',
                 data: JSON.stringify({
                   answer: ev.result.answer,
+                  messageId: ev.result.messageId,
+                  citations: ev.result.citations,
+                  actions: ev.result.actions,
+                  usageEstimated: ev.result.usageEstimated,
                   usage: ev.result.usage,
                   finishReason: ev.result.finishReason,
                 }),
@@ -131,7 +131,7 @@ export function createStreamSerializer(
                       },
                     }
                   : {}),
-                riwaq: { conversationId: ev.result.conversationId, citations: ev.result.citations },
+                riwaq: { conversationId: ev.result.conversationId, messageId: ev.result.messageId, citations: ev.result.citations, actions: ev.result.actions, usageEstimated: ev.result.usageEstimated },
               }),
             },
             { data: '[DONE]' },

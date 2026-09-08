@@ -75,7 +75,7 @@ export async function searchChunks(
       .from(chunks)
       .innerJoin(documents, eq(documents.id, chunks.documentId))
       .innerJoin(knowledgeBases, eq(knowledgeBases.id, chunks.knowledgeBaseId))
-      .where(inArray(chunks.knowledgeBaseId, kbIds))
+      .where(and(inArray(chunks.knowledgeBaseId, kbIds), eq(documents.status, 'ready')))
       .orderBy(distance)
       .limit(k)
   })

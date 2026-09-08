@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { app } from '../src/index'
+import { createStreamSerializer, serializeResult } from '../src/serializers'
+import { openApiDocument } from '../src/openapi'
 
 describe('OpenAPI contract', () => {
   it('serves a versioned 3.1 document covering the full surface', async () => {
@@ -11,7 +13,7 @@ describe('OpenAPI contract', () => {
       paths: Record<string, unknown>
     }
     expect(spec.openapi).toBe('3.1.0')
-    expect(spec.info.version).toBe('1.5.0')
+    expect(spec.info.version).toBe('1.6.0')
 
     // Chat surfaces (native + OpenAI-compatible).
     expect(spec.paths['/agents/{id}/chat']).toBeDefined()
@@ -26,8 +28,14 @@ describe('OpenAPI contract', () => {
       '/organizations/webhook',
       '/agents/{id}/analytics/learning',
       '/agents/{id}/learned-answers',
+      '/agents/{id}/learned-answers/{laId}/approve',
+      '/agents/{id}/learned-answers/{laId}/retry',
+      '/agents/{id}/learning-jobs',
+      '/agents/{id}/learning-jobs/{messageId}/retry',
+      '/agents/{id}/capabilities',
       '/agents/{id}/reminders',
       '/agents/{id}/reminders/{rid}',
+      '/agents/{id}/reminders/{rid}/retry',
       '/channels',
       '/agents/{id}/channels/telegram',
       '/agents/{id}/memories',
@@ -39,5 +47,53 @@ describe('OpenAPI contract', () => {
     ]) {
       expect(spec.paths[path], `missing ${path}`).toBeDefined()
     }
+  })
+
+  it('documents every field emitted by the native chat serializer', () => {
+    const response = serializeResult({
+      conversationId: 'conversation', messageId: 'message', answer: 'Done', citations: [], model: 'model',
+      usage: { inputTokens: 10, outputTokens: 4 }, finishReason: 'stop',
+      actions: [{ name: 'current_time', status: 'ok', summary: 'Checked the time' }], usageEstimated: true,
+    }, 'native') as Record<string, unknown>
+    expect(Object.keys(response).sort()).toEqual([...openApiDocument.components.schemas.NativeChatResult.required].sort())
+    expect(Object.keys(response).sort()).toEqual(Object.keys(openApiDocument.components.schemas.NativeChatResult.properties).sort())
+  })
+
+  it('requires reviewed text, identifies asynchronous publication, and preserves retry contracts', () => {
+    const approve = openApiDocument.paths['/agents/{id}/learned-answers/{laId}/approve'].post
+    expect(approve.requestBody.content['application/json'].schema.required).toEqual(['question', 'answer', 'confirmShared'])
+    expect(approve.requestBody.content['application/json'].schema.properties.confirmShared.const).toBe(true)
+    expect(approve.responses['202']).toBeDefined()
+    expect(openApiDocument.components.schemas.LearnedAnswer.properties.status.enum).toContain('publishing')
+    expect(openApiDocument.components.schemas.LearningReport.properties.coverage.deprecated).toBe(true)
+    expect(openApiDocument.components.schemas.Reminder.properties.scheduledFor).toBeDefined()
+    expect(openApiDocument.components.schemas.ReminderDelivery.properties.occurrenceId).toBeDefined()
+    expect(openApiDocument.paths['/messages/{id}/feedback'].post.security).toEqual([{ orgApiKey: [], endUserToken: [] }])
+  })
+
+  it('documents recoverable learning jobs and final stream citations', () => {
+    expect(openApiDocument.paths['/agents/{id}/learning-jobs/{messageId}/retry'].post.responses['202']).toBeDefined()
+    expect(openApiDocument.components.schemas.LearningJob.properties.status.enum).toEqual(['pending', 'processing', 'error', 'completed'])
+    const citations = [{ chunkId: 'chunk', documentId: 'document', documentName: 'Policy', knowledgeBaseId: 'kb', kbName: 'Knowledge', similarity: 0.8 }]
+    const frames = createStreamSerializer('native', { model: 'model' }).frames({ type: 'done', result: {
+      conversationId: 'conversation', messageId: 'message', answer: 'Done', citations, model: 'model',
+      usage: { inputTokens: 10, outputTokens: 4 }, finishReason: 'stop', actions: [], usageEstimated: false,
+    } })
+    expect(JSON.parse(frames[0]!.data).citations).toEqual(citations)
+    expect(openApiDocument.paths['/agents/{id}/chat'].post.description).toContain('done includes messageId/answer/citations/')
+  })
+
+  it('resolves every local schema reference', () => {
+    const visit = (value: unknown): void => {
+      if (!value || typeof value !== 'object') return
+      if ('$ref' in value) {
+        const reference = (value as { $ref: string }).$ref
+        expect(reference).toMatch(/^#\/components\/schemas\//)
+        const name = reference.split('/').at(-1)!
+        expect(name in openApiDocument.components.schemas, `unresolved ${reference}`).toBe(true)
+      }
+      Object.values(value).forEach(visit)
+    }
+    visit(openApiDocument)
   })
 })

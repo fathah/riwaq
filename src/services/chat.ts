@@ -1,13 +1,17 @@
-import { and, desc, eq } from 'drizzle-orm'
+import { randomUUID } from 'node:crypto'
+import { and, desc, eq, sql } from 'drizzle-orm'
 import { db } from '../db/client'
-import { agents, conversations, messages } from '../db/schema'
+import { agents, conversations, messages, endUsers } from '../db/schema'
 import { embedOne } from '../lib/embeddings'
-import { complete, streamText, type ChatMessage, type FinishReason, type LlmConfig, type StreamDone } from '../lib/llm'
+import { complete, streamText, estimateTokens, type ChatMessage, type FinishReason, type LlmConfig, type StreamDone, type LLMStream } from '../lib/llm'
 import { searchChunks } from './retrieve'
-import { recallMemories } from './memory'
+import { recallMemories, getMemoryRevision } from './memory'
 import { resolveLlmConfig } from './llm-config'
 import { buildSystemPrompt } from '../prompts/system'
-import { enqueueLearn } from '../lib/queue'
+import type { LearnPayload } from './learn'
+import { BASIC_TOOLS, type ToolContext, type Action } from './tools'
+import { validTimezone } from '../lib/reminder-time'
+import { claimToolRequest, loadToolJournal, saveToolRound, runJournaledTool } from './tool-journal'
 import { assertChatQuota, recordChatUsage, QuotaExceededError } from './usage'
 import { env } from '../env'
 import { ensureEndUser } from './users'
@@ -36,11 +40,13 @@ export class ChatError extends Error {
 
 export type PreparedTurn = {
   conversationId: string
+  messageId: string
   system: string
   llmMessages: ChatMessage[]
   citations: Citation[]
   llm: LlmConfig
-  finalize: (answer: string, inputTokens: number, outputTokens: number) => Promise<void>
+  toolContext?: ToolContext
+  finalize: (answer: string, inputTokens: number, outputTokens: number, details?: { completed: boolean; actions: Action[]; usageEstimated: boolean }) => Promise<void>
 }
 
 // One input shape for every entrypoint (native, OpenAI-compat, future adapters).
@@ -52,6 +58,8 @@ export type ChatTurnInput = {
   historyOverride?: ChatMessage[]
   maxTokens?: number
   temperature?: number
+  timezone?: string
+  requestKey?: string
 }
 
 // THE canonical chat result. Every serializer (native / OpenAI / future) reads
@@ -59,16 +67,19 @@ export type ChatTurnInput = {
 // independent of which backend produced it and stable as new backends are added.
 export type ChatResult = {
   conversationId: string
+  messageId: string
   answer: string
   citations: Citation[]
   model: string
   usage: { inputTokens: number; outputTokens: number }
   finishReason: FinishReason
+  actions: Action[]
+  usageEstimated: boolean
 }
 
 // Canonical streaming events (provider- and format-agnostic).
 export type ChatStreamEvent =
-  | { type: 'meta'; conversationId: string; citations: Citation[]; model: string }
+  | { type: 'meta'; conversationId: string; messageId: string; citations: Citation[]; model: string }
   | { type: 'token'; text: string }
   | { type: 'done'; result: ChatResult }
 
@@ -94,6 +105,11 @@ export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTur
   // keep the caller-supplied stable ID; channel adapters resolve their platform
   // identity before reaching this pipeline.
   await ensureEndUser(agent.orgId, endUserId)
+  if (input.timezone && !validTimezone(input.timezone)) throw new ChatError('Invalid IANA timezone', 400)
+  if (input.timezone) await db.update(endUsers).set({ timezone: input.timezone }).where(and(eq(endUsers.orgId, agent.orgId), eq(endUsers.id, endUserId)))
+  const [user] = await db.select({ timezone: endUsers.timezone }).from(endUsers).where(and(eq(endUsers.orgId, agent.orgId), eq(endUsers.id, endUserId))).limit(1)
+  const timezone = user?.timezone || 'UTC'
+  const memoryRevision = await getMemoryRevision(agent.id, endUserId)
 
   // 1. Resolve or create the conversation. It must belong to this agent AND to
   // the same end user. A caller-supplied conversationId is NOT proof of identity,
@@ -138,6 +154,9 @@ export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTur
     agentSystemPrompt: agent.systemPrompt,
     memories: memoryFacts,
     context: retrieved.map((r) => ({ content: r.content, documentName: r.documentName, kbName: r.kbName })),
+    toolsEnabled: env.AGENT_TOOLS_ENABLED,
+    timezone,
+    timezoneKnown: !!user?.timezone,
   })
   const llmMessages: ChatMessage[] = [...history, { role: 'user', content: message }]
 
@@ -149,7 +168,6 @@ export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTur
     kbName: r.kbName,
     similarity: Number(r.similarity.toFixed(4)),
   }))
-  const usedChunkIds = retrieved.map((r) => r.id)
   // Best retrieval similarity (post-threshold). 0 ⇒ nothing cleared the floor ⇒ a
   // likely knowledge gap. Recorded per question for the learning report.
   const topSimilarity = retrieved[0]?.similarity ?? 0
@@ -160,117 +178,183 @@ export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTur
     .values({ conversationId, role: 'user', content: message })
     .returning({ id: messages.id })
 
-  const finalize = async (answer: string, inputTokens: number, outputTokens: number) => {
-    await db.insert(messages).values({
+  const messageId = randomUUID()
+  const finalize: PreparedTurn['finalize'] = async (answer, inputTokens, outputTokens, details) => {
+    const completed = details?.completed ?? true
+    const actions = details?.actions ?? []
+    const payload: LearnPayload = {
+      agentId: agent.id, orgId: agent.orgId, endUserId,
+      userMessageId: userMsg!.id, userMessage: message, assistantMessage: answer,
+      questionEmbedding: queryEmbedding, topSimilarity, provider: agent.provider, model: agent.model,
+      timezone, skipReminderExtraction: actions.some(a => a.name.includes('reminder')),
+      memoryRevision,
+      skipMemoryExtraction: actions.some(a => ['remember_fact', 'forget_memory'].includes(a.name)),
+    }
+    await db.transaction(async tx => {
+      const inserted = await tx.insert(messages).values({
+      id: messageId,
       conversationId: conversationId!,
       role: 'assistant',
       content: answer,
-      usedChunkIds,
+      usedChunkIds: citations.map(c => c.chunkId),
       tokens: inputTokens + outputTokens,
+      replyToMessageId: userMsg!.id, completed, actions, usageEstimated: details?.usageEstimated ?? false,
+      }).onConflictDoNothing().returning({ id: messages.id })
+      if (!inserted.length) return
+      await recordChatUsage(agent.orgId, inputTokens, outputTokens, tx)
+      if (completed) await tx.execute(sql`INSERT INTO learning_jobs (message_id, payload) VALUES (${messageId}, ${JSON.stringify(payload)}::jsonb) ON CONFLICT DO NOTHING`)
     })
-    await recordChatUsage(agent.orgId, inputTokens, outputTokens)
-    // Non-blocking: enqueue durable learning (or run in-process if no queue). The
-    // payload carries orgId + provider/model, not the resolved key, so no secret
-    // is written to the job store.
-    void enqueueLearn({
-      agentId: agent.id,
-      orgId: agent.orgId,
-      endUserId,
-      userMessageId: userMsg!.id,
-      userMessage: message,
-      assistantMessage: answer,
-      questionEmbedding: queryEmbedding,
-      topSimilarity,
-      provider: agent.provider,
-      model: agent.model,
-    }).catch((err) => console.error('[learn] enqueue failed', err))
   }
 
-  return { conversationId, system, llmMessages, citations, llm, finalize }
+  return { conversationId, messageId, system, llmMessages, citations, llm, finalize,
+    ...(env.AGENT_TOOLS_ENABLED ? { toolContext: { orgId: agent.orgId, agentId: agent.id, endUserId, timezone, memoryRevision, sourceTurnId: userMsg!.id, requestKey: input.requestKey ?? userMsg!.id } } : {}),
+  }
 }
 
-type RunOpts = { maxTokens?: number; temperature?: number }
+type RunOpts = { maxTokens?: number; temperature?: number; signal?: AbortSignal }
 
-/**
- * Run a full non-streaming turn from an already-prepared turn. Splitting prepare
- * from run lets routes surface pre-flight failures (quota 429, 404, 403) as real
- * HTTP status codes before any streaming body is opened.
- */
 export async function runPrepared(prepared: PreparedTurn, opts: RunOpts = {}): Promise<ChatResult> {
-  const { system, llmMessages, citations, conversationId, llm, finalize } = prepared
-  const res = await complete({
-    config: llm,
-    system,
-    messages: llmMessages,
-    ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}),
-    ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-  })
-  await finalize(res.text, res.inputTokens, res.outputTokens)
-  return {
-    conversationId,
-    answer: res.text,
-    citations,
-    model: llm.model,
-    usage: { inputTokens: res.inputTokens, outputTokens: res.outputTokens },
-    finishReason: res.finishReason,
+  let result: ChatResult | undefined
+  for await (const event of runAgent(prepared, opts, false)) {
+    if (event.type === 'done') result = event.result
   }
+  if (!result) throw new Error('Agent did not complete the turn')
+  return result
 }
 
-/**
- * Stream a turn from an already-prepared turn, yielding canonical
- * {@link ChatStreamEvent}s (meta → token* → done).
- *
- * `finalize` runs in a `finally`, so even if the client disconnects mid-stream
- * (the consumer stops iterating → the generator is returned), the assistant
- * message is still persisted, usage is recorded, and learning is enqueued —
- * exactly once. Without this, an aborted stream silently loses the turn and its
- * token accounting (a quota-dodge hole).
- */
 export async function* streamPrepared(prepared: PreparedTurn, opts: RunOpts = {}): AsyncGenerator<ChatStreamEvent> {
-  const { system, llmMessages, citations, conversationId, llm, finalize } = prepared
-  yield { type: 'meta', conversationId, citations, model: llm.model }
+  yield* runAgent(prepared, opts, true)
+}
 
+// Both wire formats and both providers execute the same bounded tool loop.
+// Completed calls are metered across every round. A partial answer is persisted
+// for audit with completed=false and never submitted to the learning publisher.
+async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boolean): AsyncGenerator<ChatStreamEvent> {
+  const { system, llmMessages, citations, conversationId, messageId, llm, finalize, toolContext } = prepared
+  yield { type: 'meta', conversationId, messageId, citations, model: llm.model }
+  const history = [...llmMessages]
+  const actions: Action[] = []
   let answer = ''
-  let done: StreamDone | undefined
-  let finalized = false
-  const runFinalize = async () => {
-    if (finalized) return
-    finalized = true
-    await finalize(answer, done?.inputTokens ?? 0, done?.outputTokens ?? 0).catch((err) =>
-      console.error('[chat] finalize failed', err),
-    )
+  let inputTokens = 0
+  let outputTokens = 0
+  let usageEstimated = false
+  let completed = false
+  let started = false
+  let active: LLMStream | undefined
+  let finishReason: FinishReason = 'other'
+  let roundInputEstimate = 0
+  let currentText = ''
+  let toolCount = 0
+  let toolResultBudget = 24_000
+  let firstRound = 0
+  let lease: Awaited<ReturnType<typeof claimToolRequest>> | undefined
+  const checkAbort = () => { if (opts.signal?.aborted) throw new Error('Request cancelled') }
+  const addCitations = (sources?: Citation[]) => {
+    for (const citation of sources ?? []) if (!citations.some(c => c.chunkId === citation.chunkId)) citations.push(citation)
+  }
+  const fitToolResult = (result: { content: string; action: Action }) => {
+    const content = result.content.length <= toolResultBudget ? result.content : JSON.stringify({ ok: result.action.status === 'ok', summary: result.action.summary, note: 'Result omitted because this turn reached its context budget. Ask a narrower question.' })
+    toolResultBudget = Math.max(0, toolResultBudget - content.length)
+    return content
   }
 
-  const s = streamText({
-    config: llm,
-    system,
-    messages: llmMessages,
-    ...(opts.maxTokens ? { maxTokens: opts.maxTokens } : {}),
-    ...(opts.temperature !== undefined ? { temperature: opts.temperature } : {}),
-  })
   try {
-    for await (const token of s.tokens) {
-      answer += token
-      yield { type: 'token', text: token }
+    if (toolContext) {
+      lease = await claimToolRequest(toolContext)
+      const saved = await loadToolJournal(toolContext)
+      for (const round of [...new Set(saved.map(r => r.round))]) {
+        const rows = saved.filter(r => r.round === round)
+        history.push({ role: 'assistant', content: rows[0]!.assistant_text, toolCalls: rows.map(r => ({ id: r.call_id, name: r.name, arguments: r.arguments })) })
+        for (const row of rows) {
+          checkAbort()
+          await lease.assert()
+          const result = await runJournaledTool(toolContext, row)
+          addCitations(result.citations)
+          actions.push(result.action)
+          history.push({ role: 'tool', toolCallId: row.call_id, content: fitToolResult(result) })
+          toolCount++
+        }
+        firstRound = round + 1
+      }
     }
-    done = await s.done
-    await runFinalize()
+    for (let round = firstRound; round <= env.AGENT_MAX_TOOL_ROUNDS; round++) {
+      checkAbort()
+      // Once the budget is used, request a final answer with no more tools.
+      const tools = toolContext && round < env.AGENT_MAX_TOOL_ROUNDS && toolCount < 12 ? BASIC_TOOLS : undefined
+      const callOpts = { config: llm, system, messages: history, tools, maxTokens: opts.maxTokens, temperature: opts.temperature, signal: opts.signal }
+      let response: StreamDone & { text?: string }
+      currentText = ''
+      started = true
+      roundInputEstimate = estimateTokens(system + JSON.stringify(history) + JSON.stringify(tools ?? []))
+      if (streaming) {
+        active = streamText(callOpts)
+        try {
+          for await (const token of active.tokens) {
+            currentText += token
+            answer += token
+            yield { type: 'token', text: token }
+          }
+          response = await active.done
+        } catch (error) {
+          throw error
+        }
+      } else {
+        const result = await complete(callOpts)
+        currentText = result.text
+        answer += currentText
+        response = { ...result, completed: true }
+      }
+      inputTokens += response.inputTokens
+      outputTokens += response.outputTokens
+      usageEstimated ||= response.usageEstimated ?? false
+      active = undefined
+      started = false
+      finishReason = response.finishReason
+      const calls = response.toolCalls ?? []
+      if (!calls.length) {
+        completed = finishReason === 'stop' && response.completed !== false
+        break
+      }
+      if (!toolContext || !tools || calls.length + toolCount > 12) {
+        throw new ChatError('Agent exceeded its tool budget', 422)
+      }
+      if (finishReason !== 'tool_use' || response.completed === false) throw new Error('Incomplete tool request')
+      if (calls.some(c => typeof c.id !== 'string' || !c.id || c.id.length > 200 || typeof c.name !== 'string' || c.name.length > 100 || typeof c.arguments !== 'string' || c.arguments.length > 16_000)) throw new Error('Invalid or oversized tool request')
+      const rows = await saveToolRound(toolContext, round, toolCount, currentText, calls)
+      history.push({ role: 'assistant', content: currentText, toolCalls: calls })
+      for (const row of rows) {
+        checkAbort()
+        await lease!.assert()
+        const result = await runJournaledTool(toolContext, row)
+        addCitations(result.citations)
+        actions.push(result.action)
+        const content = fitToolResult(result)
+        history.push({ role: 'tool', content, toolCallId: row.call_id })
+        toolCount++
+      }
+      if (currentText) {
+        answer += '\n\n'
+        if (streaming) yield { type: 'token', text: '\n\n' }
+      }
+    }
   } finally {
-    // Covers early-return (client disconnect) where the try block didn't complete.
-    await runFinalize()
+    // Returning an async generator early closes its nested iterator first. The
+    // provider's finally stores its best available usage in this snapshot.
+    if (started) {
+      active?.cancel?.()
+      const partial = active?.snapshot?.()
+      inputTokens += partial?.inputTokens ?? roundInputEstimate
+      outputTokens += partial?.outputTokens ?? estimateTokens(currentText)
+      usageEstimated ||= partial?.usageEstimated ?? true
+    }
+    try { await finalize(answer, inputTokens, outputTokens, { completed, actions, usageEstimated }) }
+    finally { await lease?.release() }
   }
 
-  yield {
-    type: 'done',
-    result: {
-      conversationId,
-      answer,
-      citations,
-      model: llm.model,
-      usage: { inputTokens: done?.inputTokens ?? 0, outputTokens: done?.outputTokens ?? 0 },
-      finishReason: done?.finishReason ?? 'other',
-    },
-  }
+  yield { type: 'done', result: {
+    conversationId, messageId, answer, citations, model: llm.model,
+    usage: { inputTokens, outputTokens }, finishReason, actions, usageEstimated,
+  } }
 }
 
 /** Convenience: prepare + run in one call (native non-streaming path). */
@@ -289,7 +373,7 @@ async function loadHistory(conversationId: string): Promise<ChatMessage[]> {
   const rows = await db
     .select({ role: messages.role, content: messages.content })
     .from(messages)
-    .where(eq(messages.conversationId, conversationId))
+    .where(and(eq(messages.conversationId, conversationId), eq(messages.completed, true)))
     .orderBy(desc(messages.createdAt))
     .limit(HISTORY_MESSAGES)
   return rows

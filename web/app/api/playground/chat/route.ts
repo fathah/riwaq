@@ -6,6 +6,7 @@ type PlaygroundRequest = {
   agentId?: unknown
   conversationId?: unknown
   message?: unknown
+  timezone?: unknown
 }
 
 export async function POST(request: Request) {
@@ -17,13 +18,18 @@ export async function POST(request: Request) {
   const agentId = typeof body?.agentId === 'string' ? body.agentId.trim() : ''
   const message = typeof body?.message === 'string' ? body.message.trim() : ''
   const conversationId = typeof body?.conversationId === 'string' ? body.conversationId.trim() : ''
+  const timezone = typeof body?.timezone === 'string' ? body.timezone.trim() : ''
 
   if (!agentId) return NextResponse.json({ error: 'Select an agent' }, { status: 400 })
   if (!message) return NextResponse.json({ error: 'Message is required' }, { status: 400 })
   if (message.length > 20_000) return NextResponse.json({ error: 'Message must be 20,000 characters or fewer' }, { status: 400 })
+  if (timezone) {
+    try { new Intl.DateTimeFormat('en', { timeZone: timezone }).format() }
+    catch { return NextResponse.json({ error: 'Choose a valid timezone' }, { status: 400 }) }
+  }
 
   try {
-    const result = await chatWithAgent(agentId, { message, ...(conversationId ? { conversationId } : {}) })
+    const result = await chatWithAgent(agentId, { message, ...(conversationId ? { conversationId } : {}), ...(timezone ? { timezone } : {}) })
     return NextResponse.json(result)
   } catch (error) {
     if (error instanceof RiwaqApiError) {

@@ -1,10 +1,22 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { AgentChannelModal } from '../../../../components/agent-channel-modal'
+import { AgentWorkspaceNavigation } from '../../../../components/agent-workspace-navigation'
 import { EditAgentInstructionsModal } from '../../../../components/action-modals'
 import { AddAgentMemoryModal, DeleteAgentMemoryModal, EditAgentMemoryModal, ForgetAgentUserModal } from '../../../../components/agent-memory-modals'
-import { getAgent, getAgentChannels, getAgentMemories, getUsers, RiwaqApiError } from '../../../../lib/riwaq'
-import type { AgentChannel, AgentDetail, AgentMemory, EndUser } from '../../../../lib/riwaq'
+import { getAgent, getAgentCapabilities, getAgentChannels, getAgentMemories, getUsers, RiwaqApiError } from '../../../../lib/riwaq'
+import type { AgentCapabilities, AgentChannel, AgentDetail, AgentMemory, EndUser } from '../../../../lib/riwaq'
+
+const capabilityCopy: Record<string, { name: string; description: string }> = {
+  current_time: { name: 'Check the time', description: 'Use the current time and the user’s timezone to plan accurately.' },
+  search_knowledge: { name: 'Search knowledge', description: 'Find relevant information in the knowledge bases available to this agent.' },
+  list_reminders: { name: 'View reminders', description: 'Show a user their scheduled reminders and delivery status.' },
+  create_reminder: { name: 'Schedule reminders', description: 'Set a reminder at the requested date, time, and timezone, with optional repeats.' },
+  cancel_reminder: { name: 'Cancel reminders', description: 'Cancel a user’s reminder when they ask.' },
+  list_memories: { name: 'Review memory', description: 'Show users the personal facts this agent remembers about them.' },
+  remember_fact: { name: 'Remember and correct facts', description: 'Save facts a user shares or replace an outdated memory with their correction.' },
+  forget_memory: { name: 'Forget a memory', description: 'Remove a personal fact when its owner asks the agent to forget it.' },
+}
 
 function memoryScope(endUserId: string | null): string {
   if (!endUserId) return 'Agent-wide'
@@ -19,6 +31,7 @@ function memoryDate(value: string): string {
 export default async function AgentPage({ params }: { params: Promise<{ agentId: string }> }) {
   const { agentId } = await params
   let agent: AgentDetail
+  let capabilities: AgentCapabilities
   let channels: AgentChannel[]
   let memories: AgentMemory[]
   let users: EndUser[]
@@ -27,6 +40,7 @@ export default async function AgentPage({ params }: { params: Promise<{ agentId:
     // Keep management reads lightweight under small self-hosted concurrency
     // limits. The dashboard shell also performs its own authenticated reads.
     agent = await getAgent(agentId)
+    capabilities = await getAgentCapabilities(agentId)
     channels = await getAgentChannels(agentId)
     memories = await getAgentMemories(agentId)
     users = await getUsers()
@@ -55,6 +69,8 @@ export default async function AgentPage({ params }: { params: Promise<{ agentId:
         </div>
       </header>
 
+      <AgentWorkspaceNavigation agentId={agent.id} active="overview" />
+
       <section className="agent-detail-grid">
         <article className="agent-detail-card">
           <span className="eyebrow">Configuration</span>
@@ -76,6 +92,25 @@ export default async function AgentPage({ params }: { params: Promise<{ agentId:
           </div>
           <AgentChannelModal agent={agent} channel={telegram} />
         </article>
+      </section>
+
+      <section className="agent-memory-section">
+        <header className="section-action-header">
+          <div><span className="eyebrow">Available actions</span><h3>Capabilities</h3><p>Actions this agent can carry out in a conversation. Personal reminders and memories stay with their owner.</p></div>
+          <span className={`workspace-status ${capabilities.enabled ? 'status-approved' : ''}`}>{capabilities.enabled ? `${capabilities.tools.length} enabled` : 'Disabled'}</span>
+        </header>
+        {!capabilities.enabled ? (
+          <div className="knowledge-state"><strong>Conversation actions are disabled</strong><p>Enable actions in the server configuration to let this agent manage reminders and memory during a conversation.</p></div>
+        ) : capabilities.tools.length === 0 ? (
+          <div className="knowledge-state"><strong>No actions are available yet</strong><p>This server has no conversation actions configured for the agent.</p></div>
+        ) : (
+          <ul className="agent-capability-grid">
+            {capabilities.tools.map((tool) => {
+              const display = capabilityCopy[tool.name] ?? { name: tool.name.replace(/_/g, ' ').replace(/^./, (letter) => letter.toUpperCase()), description: tool.description }
+              return <li key={tool.name}><span aria-hidden="true">✓</span><div><h4>{display.name}</h4><p>{display.description}</p></div></li>
+            })}
+          </ul>
+        )}
       </section>
 
       <section className="agent-memory-section">

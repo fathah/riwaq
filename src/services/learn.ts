@@ -21,6 +21,10 @@ export type LearnPayload = {
   topSimilarity: number
   provider: string | null
   model: string | null
+  timezone?: string
+  skipReminderExtraction?: boolean
+  skipMemoryExtraction?: boolean
+  memoryRevision?: number
 }
 
 /**
@@ -54,11 +58,12 @@ export async function processLearn(p: LearnPayload): Promise<void> {
   }
 
   try {
-    const usage = await extractAndStoreMemories({
+    const usage = p.skipMemoryExtraction || p.memoryRevision === undefined ? { inputTokens: 0, outputTokens: 0 } : await extractAndStoreMemories({
       agentId: p.agentId,
       endUserId: p.endUserId,
       userMessage: p.userMessage,
       assistantMessage: p.assistantMessage,
+      expectedRevision: p.memoryRevision,
       llm,
     })
     add(usage)
@@ -69,13 +74,15 @@ export async function processLearn(p: LearnPayload): Promise<void> {
 
   // Auto-create reminders from dated commitments the user mentioned (renewals,
   // deadlines…). Opt-in via env; isolated like the other learn steps.
-  if (env.REMINDER_AUTO_EXTRACT) {
+  if (env.REMINDER_AUTO_EXTRACT && !p.skipReminderExtraction) {
     try {
       const usage = await extractReminders({
         orgId: p.orgId,
         agentId: p.agentId,
         endUserId: p.endUserId,
         userMessage: p.userMessage,
+        timezone: p.timezone,
+        sourceTurnId: p.userMessageId,
         llm,
       })
       add(usage)

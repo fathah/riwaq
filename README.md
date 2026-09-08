@@ -3,10 +3,10 @@
 </p>
 
 Multi-tenant AI agent infrastructure. **RAG + per-agent memory + question analytics +
-a per-org self-learning loop + scheduled reminders + messaging channels**. One backend hosts many
+reviewed learning + scoped actions + scheduled reminders + messaging channels**. One backend hosts many
 organizations, each with many independent agents. Every agent has its own private
-knowledge base and can optionally **share** knowledge bases with other agents in the
-same org.
+knowledge base. Every **shared** knowledge base is readable by all agents in the
+same organization; agent links do not restrict that access.
 
 Provider-agnostic on both sides:
 
@@ -29,25 +29,42 @@ A business creates an **agent**, uploads **knowledge**, and end-users chat with 
 turn runs one pipeline:
 
 ```
-message ─▶ embed ─▶ KB search (private + shared) + memory recall ─▶ build prompt ─▶ Claude ─▶ answer
-                                                                                       │
-                                                       persist + learn (async) ────────┘
+message ─▶ embed ─▶ KB search + memory recall ─▶ prompt ─▶ model/tool loop ─▶ answer
+                                                                            │
+                                     persist answer + background learning ◀──┘
 ```
 
-The async learning loop, after each response: extracts durable **memories**, clusters the
-question into a **topic** (powering "most asked"), records the retrieval quality (for
-gap detection), and — optionally — extracts **dated commitments** into reminders. None of
-it adds latency to the answer.
+After each completed response, background learning extracts durable **memories**,
+clusters the question into a **topic** (powering "most asked"), records retrieval
+similarity for gap detection, and optionally extracts timed commitments into reminders.
+The learning job is committed with the assistant message; its model work runs afterward.
 
 Two features build on those signals:
 
-- **Self-learning** — thumbs-up answers cluster into **learned answers**; once enough
-  *distinct* end users endorse one (or an operator approves it) the Q&A is promoted into
-  the agent's knowledge base, so it answers better over time. A **learning report**
-  surfaces knowledge gaps ranked by how often they're asked. See [Self-learning](#self-learning).
-- **Reminders** — agents remember dates (renewals, deadlines) and fire a **signed webhook**
-  to your backend at due time; reminders can be created via API or auto-extracted from
-  chat. See [Reminders](#reminders).
+- **Reviewed learning** — thumbs-up answers become operator-only review candidates.
+  Operators edit the exact question and answer, remove private information, and explicitly
+  confirm sharing before publication into the agent's KB. Votes never publish automatically.
+  A learning report separates retrieval coverage from user feedback. See [Self-learning](#self-learning).
+- **Reminders** — create, list, and cancel reminders through chat tools or the API.
+  Delivery uses an organization webhook or the user's private Telegram chat with this agent.
+  See [Reminders](#reminders).
+
+### Built-in actions
+
+Agents can read the current time, search permitted knowledge, create/list/cancel the
+current user's reminders, and inspect/remember/correct/forget that user's memories.
+The server supplies organization, agent, and user identity; the model cannot choose
+another user's scope. Writes require an explicit user request. Missing date, time,
+timezone, or cancellation target should trigger a clarification.
+
+`AGENT_TOOLS_ENABLED=1` enables these tools by default. `AGENT_MAX_TOOL_ROUNDS=4`
+bounds tool rounds (maximum 12 calls per turn), followed by a final model response.
+`GET /agents/:id/capabilities` lists the available tools. `actions` records successful
+and failed calls in the chat response. This is a bounded action system, not arbitrary
+shell execution or autonomous model training.
+
+An action journal saves model calls before execution and stores their results. Channel
+retries replay the saved actions; reminder creation also uses an idempotency key.
 
 ### Telegram bots
 
@@ -75,13 +92,17 @@ being handed to the durable channel worker. A PostgreSQL advisory lock ensures o
 one Riwaq replica polls each bot. WhatsApp and other providers can be
 added as adapters over the same `agent_channels` and canonical chat layer.
 
-**Isolation by default, sharing by opt-in:**
+**Knowledge and user scope:**
 
-| Always isolated per agent                                                        | Shareable within an org (opt-in) |
-| -------------------------------------------------------------------------------- | -------------------------------- |
-| memory, conversations, messages, topics, analytics, feedback, learned answers, reminders | knowledge bases                  |
+| Data | Access |
+| --- | --- |
+| Agent private KB | All users of its owning agent |
+| Organization shared KB | All agents and their users in the organization |
+| User memory, conversations, reminders | Bound to agent and canonical user; operators can manage their organization |
+| Learning review candidates | Operator-only until exact reviewed text is published |
 
-Nothing ever crosses an organization boundary.
+Organization boundaries are enforced by authenticated routes and database constraints.
+Do not upload personal material to an agent KB expecting per-user access control.
 
 ---
 
@@ -134,10 +155,16 @@ The dashboard in [`web/`](web/) is a separate Next.js App Router application. It
 keeps the organization API key on the server and protects management actions with
 an HTTP-only signed session.
 
+In production, the console's operator Playground requires `RIWAQ_ADMIN_TOKEN` on
+the dashboard server in addition to its organization key and dashboard login token.
+Docker Compose forwards `ADMIN_TOKEN` under that name. Public chat integrations
+instead authenticate their users with `X-End-User-Token`.
+
 It currently provides:
 
 - route-based Overview, Agents, Users, Playground, Knowledge, Organizations, and Settings pages in one persistent sidebar;
-- a server-proxied Playground for chatting with any agent in the active organization, including citations and token usage;
+- a server-proxied Playground for chatting with any agent in the active organization, including citations, answer ratings, action results, and token usage;
+- per-agent learning review and reminder management, including failed publication/delivery retries;
 - API readiness, organization usage, token quota, and storage summaries;
 - modal workflows for agent and shared knowledge-base creation;
 - organization user management, external identity linking, and per-user memory editing across agents;
@@ -212,12 +239,13 @@ curl -sX POST $B/agents/$AGENT/chat -H "authorization: Bearer $KEY" \
   -H 'content-type: application/json' \
   -H "X-End-User-Token: $END_USER_TOKEN" \
   -d '{"endUserId":"u_123","message":"What is the refund window?"}'
-# → { conversationId, answer, citations:[...], model, usage, finishReason }   (canonical shape)
+# → { conversationId, messageId, answer, citations:[...], model, usage, finishReason, actions, usageEstimated }   (canonical shape)
 #   add ?stream=1 for SSE (events: meta → token → done)
 #   add ?format=openai to get the OpenAI chat.completion shape from this same endpoint
 
 # 5. Feedback on an assistant message
 curl -sX POST $B/messages/<messageId>/feedback -H "authorization: Bearer $KEY" \
+  -H "X-End-User-Token: $END_USER_TOKEN" \
   -H 'content-type: application/json' -d '{"rating":"up"}'
 
 # 6. Analytics — most-asked topics, auto-clustered
@@ -265,19 +293,17 @@ of provider.
 ### Shared knowledge bases
 
 ```bash
-# Create a shared KB at the org level, add docs, link it to one or more agents
+# Create a shared KB at the org level; every agent in this org can read it
 KB=$(curl -sX POST $B/knowledge-bases -H "authorization: Bearer $KEY" \
   -H 'content-type: application/json' -d '{"name":"Company Policies"}' | jq -r .id)
 
 curl -sX POST $B/knowledge-bases/$KB/documents -H "authorization: Bearer $KEY" \
   -H 'content-type: application/json' -d '{"name":"pto","text":"Employees get 25 PTO days."}'
-
-curl -sX POST $B/agents/$AGENT/knowledge-bases -H "authorization: Bearer $KEY" \
-  -H 'content-type: application/json' -d "{\"knowledgeBaseId\":\"$KB\"}"
 ```
 
-Now `$AGENT` retrieves across **its private KB + the shared KB**. A shared KB can only be
-linked to agents in the same org.
+Every agent in this organization now retrieves across **its private KB + all shared KBs**.
+The legacy link/unlink endpoints retain association metadata; unlinking does not revoke
+access to a shared KB. Keep agent-specific documents in its private KB.
 
 ---
 
@@ -312,8 +338,14 @@ Claude-backed and a GPT-backed agent return byte-identical structure.
 provider (anthropic | openai | future) ─▶ canonical ChatResult ─▶ serializer ─▶ native | openai
 ```
 
-- **Native** (default) — Riwaq's own shape: `{ conversationId, answer, citations, model, usage, finishReason }`.
+- **Native** (default) — Riwaq's own shape: `{ conversationId, messageId, answer, citations, model, usage, finishReason, actions, usageEstimated }`.
   This is the stable, first-party contract you build against.
+  `messageId` identifies the stored assistant answer for feedback. `usage` includes all
+  model rounds; `usageEstimated` marks missing provider usage filled by estimates.
+  Native SSE emits `meta` (IDs, citations, model), `token`, then `done` (answer,
+  messageId, citations, actions, usage, usageEstimated, finishReason). Final citations
+  include knowledge sources discovered by tools during the turn. Interrupted answers are
+  retained for audit as incomplete and excluded from feedback and learning.
 - **OpenAI** — request it two ways:
   - the dedicated endpoint `POST /v1/chat/completions` (OpenAI in, OpenAI out), or
   - `?format=openai` on the native endpoint (native in, OpenAI out).
@@ -348,7 +380,7 @@ resp = client.chat.completions.create(
     user="u_123",                              # → endUserId for memory & analytics
 )
 print(resp.choices[0].message.content)
-# resp.riwaq → { conversationId, citations } (non-standard extension; safely ignored by strict clients)
+# resp.riwaq → { conversationId, messageId, citations, actions, usageEstimated } (non-standard extension; safely ignored by strict clients)
 ```
 
 ```bash
@@ -358,6 +390,9 @@ curl -sX POST $B/v1/chat/completions -H "authorization: Bearer $KEY" \
   -d "{\"model\":\"$AGENT\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
 ```
 
+- **Timezone** — native and OpenAI-compatible requests accept the Riwaq `timezone` field
+  (IANA name). It is stored for the user; an unknown timezone should be clarified before
+  scheduling an ambiguous local time.
 - **History is client-owned** — send the full `messages` array each call (OpenAI contract).
 - **Client `system` messages are ignored** — the agent's own system prompt and grounding
   rules stay authoritative.
@@ -370,76 +405,111 @@ Works out of the box with the `openai` SDKs, LangChain, OpenWebUI, LibreChat, an
 
 ## Self-learning
 
-Each org's agents get better at answering their own users' questions over time — no model
-training, just a feedback flywheel over signals the pipeline already emits.
+Learning means persistent memory and reviewed knowledge accumulation; it does not
+retrain the underlying model or prove that answer quality improves automatically.
 
-- **Endorse** — an end-user thumbs-up feeds the learning loop. Equivalent questions
-  cluster into a single **learned answer** candidate that counts *distinct* endorsing
-  users (one vote per user, enforced in the DB — can't be inflated).
-- **Promote** — a candidate becomes knowledge two ways:
-  - **operator approval** (default), or
-  - **auto-promotion** once distinct endorsements reach the org's threshold.
-  Promotion writes the Q&A into the agent's KB as a `learned` document, so future
-  retrieval surfaces the vetted answer. Fully reversible (delete the document).
-- **Report** — knowledge gaps (questions the KB couldn't answer well) ranked by frequency,
-  plus answer coverage and the candidate pipeline.
+- **Feedback** — a completed answer's `messageId` can receive `up` or `down` from
+  its authenticated user. Candidate grouping requires both similar questions and
+  matching answers. Repeated votes do not inflate distinct-user counts; changing a
+  vote retracts that answer's support.
+- **Review** — raw candidate text remains operator-only. Edit the exact question and
+  answer to remove personal details, verify the claim, and explicitly confirm sharing.
+  Approved text will be readable by every user of that agent. No number of votes
+  publishes raw conversation text automatically.
+- **Publish** — approval returns HTTP 202 with `status:"publishing"`. A durable
+  publication worker indexes the saved reviewed text, then marks it `approved`.
+  Failed attempts expose `publicationError`, `publicationAttempts`, and
+  `publicationRetryAt`; retry uses the same reviewed content.
+- **Report** — `retrievalCoverage` measures similarity coverage, while `feedback`
+  reports actual up/down ratings. Neither is an answer-correctness evaluation.
+  Legacy `coverage.answerRate` remains a deprecated retrieval-only alias.
 
 ```bash
-# Set the auto-promote threshold (distinct users). 0 = operator approval only.
-curl -sX PUT $B/organizations/learning -H "authorization: Bearer $KEY" \
-  -H 'content-type: application/json' -d '{"autoPromoteThreshold":3}'
-
-# Review pending candidates and approve one
+# Review pending material as an operator; do not attach an end-user token.
 curl -s "$B/agents/$AGENT/learned-answers?status=pending" -H "authorization: Bearer $KEY"
-curl -sX POST $B/agents/$AGENT/learned-answers/<id>/approve -H "authorization: Bearer $KEY"
+curl -sX POST $B/agents/$AGENT/learned-answers/<id>/approve \
+  -H "authorization: Bearer $KEY" -H 'content-type: application/json' -d '{
+    "question":"What is the refund window?",
+    "answer":"Refunds are available within 30 days of purchase.",
+    "confirmShared":true
+  }'
+# → 202 { "ok":true, "status":"publishing" }
 
-# What should we teach this agent next?
+# Retry a failed/stalled publication after fixing its underlying cause.
+curl -sX POST $B/agents/$AGENT/learned-answers/<id>/retry -H "authorization: Bearer $KEY"
 curl -s $B/agents/$AGENT/analytics/learning -H "authorization: Bearer $KEY"
-# → { coverage:{answered,unanswered,answerRate}, gaps:[{topic,count,avgSimilarity}], learned:{pending,approved,rejected} }
+# → { retrievalCoverage:{totalQuestions,covered,uncovered,coverageRate},
+#     feedback:{up,down}, gaps:[...], learned:{pending,publishing,approved,rejected}, coverage:{...} }
 ```
 
-End-user feedback is untrusted, so a candidate only becomes knowledge via the
-distinct-user threshold or an operator — never a single actor.
+`PUT /organizations/learning` is deprecated and accepts only
+`{"autoPromoteThreshold":0}`; nonzero values return 400. The upgrade quarantines
+legacy published learned documents by marking them unavailable to retrieval and
+returns their candidates to pending review. Source records are retained for review.
+
+Completed-turn learning has a separate outbox. Operators can inspect
+`GET /agents/:id/learning-jobs` for message IDs, attempts, status, next attempt, and
+sanitized errors, then retry an unfinished job with
+`POST /agents/:id/learning-jobs/:messageId/retry` (202 `pending`). Active leases and
+completed jobs cannot be retried. These endpoints reject end-user-scoped requests.
+Metrics expose `riwaq_queue_learning_outbox_pending` and
+`riwaq_queue_learning_outbox_failed` for monitoring.
 
 ---
 
 ## Reminders
 
-Agents remember dates (renewals, deadlines, follow-ups) and fire a **signed webhook** to
-your backend at due time, which your system turns into an email / SMS / push.
+Ask an agent to create a reminder with an explicit time and timezone, or use the
+operator API. An organization webhook takes priority. Without one, delivery resolves
+the canonical user's identity to this agent's connected **private Telegram chat**;
+group-only sessions are never used. Chat tools reject scheduling if no destination
+exists. The operator API can stage reminders before delivery is configured, but they
+will enter `error` if no destination exists when due.
 
 ```bash
-# 1. Configure the org webhook once — the signing secret is returned ONCE, store it
+# Optional webhook — signing secret returned ONCE; store it securely.
 curl -sX PUT $B/organizations/webhook -H "authorization: Bearer $KEY" \
   -H 'content-type: application/json' -d '{"url":"https://acme.example.com/riwaq-hook"}'
-# → { webhook: { url, secret } }   (verify X-Riwaq-Signature with this secret)
 
-# 2. Schedule a reminder — static message OR an agent-composed `prompt`
+# Use an explicit local time + IANA timezone, or an ISO timestamp with an offset.
 curl -sX POST $B/agents/$AGENT/reminders -H "authorization: Bearer $KEY" \
   -H 'content-type: application/json' -d '{
     "title":"Acme plan renewal",
-    "dueAt":"2027-03-03T09:00:00Z",
+    "dueAt":"2027-03-03T09:00:00",
+    "timezone":"Asia/Kolkata",
     "recurrence":"yearly",
-    "prompt":"Write a friendly reminder that the Acme plan renews today.",
-    "endUserId":"u_123"
+    "message":"Your Acme plan renews today.",
+    "endUserId":"u_123",
+    "idempotencyKey":"customer-123-renewal-2027"
   }'
 ```
 
-- **Delivery** — an SSRF-guarded POST with `X-Riwaq-Signature: sha256=<hmac>` over
-  `timestamp.body`; every attempt is logged (`GET /agents/:id/reminders/:rid/deliveries`).
-- **Recurrence** — `daily | weekly | monthly | yearly` advances to the next occurrence;
-  one-offs complete. Failed deliveries retry with backoff, then flip to `error`.
-- **Auto-extraction** — when `REMINDER_AUTO_EXTRACT=1`, the learn loop detects dated
-  commitments in chat ("renews March 3") and creates reminders (`source:"auto"`), guarded
-  by future-date-only, a horizon cap, a per-user cap, and de-duplication.
-- **Scheduler** — a DB poller (multi-node safe via `FOR UPDATE SKIP LOCKED`) that runs on
-  every replica; no Redis required.
+- **Timing** — `dueAt` anchors the original schedule; `scheduledFor` is the current
+  occurrence; `nextFireAt` may instead be a retry time. Recurrence preserves local
+  time through DST, clamps short months, and retains the original month-end/leap-day
+  anchor. Past occurrences are skipped after successful delivery to avoid a backlog
+  flood. Invalid calendar dates and nonexistent DST input times are rejected. The
+  operator API accepts a date-only value as 09:00 local; chat tools require a time.
+- **Recovery** — leased claims recover after process crashes. Failures retry with
+  backoff and eventually enter `error`. `POST /agents/:id/reminders/:rid/retry` retries
+  error or abandoned firing reminders. Cancellation also covers firing reminders,
+  but cannot recall a message already being sent.
+- **Delivery** — webhooks use an SSRF-guarded POST signed with
+  `X-Riwaq-Signature: sha256=<hmac>` over `timestamp.body`. Delivery history records
+  transport and occurrence IDs. Delivery is **at-least-once**: a crash after remote
+  acceptance can cause repetition. Webhook receivers must deduplicate `occurrenceId`.
+  Telegram provides no equivalent receiver idempotency guarantee.
+- **Extraction** — passive `REMINDER_AUTO_EXTRACT` defaults to **0**. Opting in adds
+  a background model call, preserves explicit times, and applies horizon/user caps
+  and occurrence deduplication. Missing times are omitted. Turns invoking reminder
+  tools suppress passive extraction to avoid a second reminder.
 
 Webhook payload:
 
 ```json
-{ "type":"reminder", "reminderId":"…", "agentId":"…", "endUserId":"u_123",
-  "title":"Acme plan renewal", "message":"…", "dueAt":"…", "firedAt":"…",
+{ "type":"reminder", "reminderId":"…", "occurrenceId":"reminder-id:scheduled-instant",
+  "agentId":"…", "endUserId":"u_123", "title":"Acme plan renewal", "message":"…",
+  "dueAt":"…", "scheduledFor":"…", "timezone":"Asia/Kolkata", "firedAt":"…",
   "recurrence":"yearly", "source":"api", "occurrence":1 }
 ```
 
@@ -453,7 +523,7 @@ Webhook payload:
 | GET    | `/organizations/me`                       | current org + LLM config (key masked)                                             |
 | GET    | `/organizations/usage`                    | persistent token/spend usage + live storage counts and ceilings                   |
 | PUT    | `/organizations/llm`                      | set org LLM config `{ provider?, baseUrl?, apiKey?, model? }` (null clears)       |
-| PUT    | `/organizations/learning`                 | set self-learning auto-promote threshold `{ autoPromoteThreshold }`               |
+| PUT    | `/organizations/learning`                 | deprecated; accepts only `{ autoPromoteThreshold: 0 }`               |
 | PUT    | `/organizations/webhook`                  | set reminder webhook `{ url, secret? }`; returns signing secret once (null clears) |
 | POST   | `/agents`                                 | `{ name, systemPrompt?, provider?, model? }`; auto-creates the agent's private KB |
 | PATCH  | `/agents/:id`                             | update persistent agent instructions with `{ systemPrompt }`; empty clears custom instructions |
@@ -468,28 +538,33 @@ Webhook payload:
 | GET    | `/users/:userId/memories`                 | user-specific memories across all agents |
 | DELETE | `/users/:userId/identities/:identityId`   | disconnect one platform mapping without deleting user state |
 | GET    | `/agents`                                 | list the organization's agents (paginated)                                       |
-| GET    | `/agents/:id`                             | agent + linked KBs                                                                |
+| GET    | `/agents/:id/capabilities` | enabled built-in tools and descriptions |
+| GET    | `/agents/:id`                             | agent + accessible private/shared KBs                                             |
 | POST   | `/knowledge-bases`                        | create a shared KB                                                                |
 | GET    | `/knowledge-bases`                        | list the org's KBs                                                                |
-| POST   | `/agents/:id/knowledge-bases`             | link a shared KB to an agent                                                      |
+| POST   | `/agents/:id/knowledge-bases`             | legacy association metadata; shared KBs already reach all org agents                                                      |
 | GET    | `/agents/:id/knowledge-bases`             | KBs the agent can read                                                            |
-| DELETE | `/agents/:id/knowledge-bases/:kbId`       | unlink (never the private KB)                                                     |
+| DELETE | `/agents/:id/knowledge-bases/:kbId`       | remove legacy association; does not revoke shared KB access                                                     |
 | POST   | `/knowledge-bases/:kbId/documents`        | upload file or text → async ingest                                                |
 | POST   | `/agents/:id/documents`                   | convenience: upload into the agent's private KB                                   |
 | GET    | `/knowledge-bases/:kbId/documents`        | list documents (with status)                                                      |
 | DELETE | `/knowledge-bases/:kbId/documents/:docId` | delete (cascades to chunks)                                                       |
-| POST   | `/agents/:id/chat`                        | `{ endUserId, message, conversationId? }`; `?stream=1` SSE; `?format=openai`      |
+| POST   | `/agents/:id/chat`                        | `{ endUserId, message, conversationId?, timezone? }`; `?stream=1` SSE; `?format=openai`      |
 | POST   | `/messages/:id/feedback`                  | `{ rating: "up" \| "down" }`; `up` feeds self-learning                            |
 | GET    | `/agents/:id/analytics/top-questions`     | most-asked topics                                                                 |
-| GET    | `/agents/:id/analytics/learning`          | knowledge gaps, answer coverage, learned-answer pipeline                          |
-| GET    | `/agents/:id/learned-answers`             | learned-answer candidates (`?status=pending\|approved\|rejected`)                 |
-| POST   | `/agents/:id/learned-answers/:laId/approve` | operator approval → promote into the KB                                         |
+| GET    | `/agents/:id/analytics/learning`          | retrieval coverage, feedback, gaps, publication states                          |
+| GET    | `/agents/:id/learning-jobs` | operator-only background learning status, paginated |
+| POST   | `/agents/:id/learning-jobs/:messageId/retry` | retry unfinished unleased learning job → 202 pending |
+| GET    | `/agents/:id/learned-answers`             | learned-answer candidates (`?status=pending\|publishing\|approved\|rejected`)                 |
+| POST   | `/agents/:id/learned-answers/:laId/approve` | review `{ question, answer, confirmShared:true }` → 202 publishing                                         |
+| POST   | `/agents/:id/learned-answers/:laId/retry` | retry saved reviewed publication |
 | POST   | `/agents/:id/learned-answers/:laId/reject` | operator rejection                                                              |
-| POST   | `/agents/:id/reminders`                   | schedule a reminder `{ title, dueAt, message?\|prompt?, recurrence?, endUserId? }` |
+| POST   | `/agents/:id/reminders`                   | schedule a reminder `{ title, dueAt, timezone?, message?, prompt?, recurrence?, endUserId?, idempotencyKey? }` |
 | GET    | `/agents/:id/reminders`                   | list reminders (`?status=`)                                                        |
 | GET    | `/agents/:id/reminders/:rid`              | get one reminder                                                                  |
 | DELETE | `/agents/:id/reminders/:rid`              | cancel a reminder                                                                 |
-| GET    | `/agents/:id/reminders/:rid/deliveries`   | webhook delivery audit trail                                                      |
+| POST   | `/agents/:id/reminders/:rid/retry` | retry failed or abandoned delivery |
+| GET    | `/agents/:id/reminders/:rid/deliveries`   | webhook/private Telegram delivery audit trail                                                      |
 | POST   | `/v1/chat/completions`                    | OpenAI-compatible; `model` = agent id/name; `stream` supported                    |
 | GET    | `/v1/models`                              | the org's agents, as OpenAI models                                                |
 | GET    | `/health`                                 | DB ping                                                                           |
@@ -504,25 +579,28 @@ Webhook payload:
 ```
 organization (tenant boundary, scoped by API key)
  ├── agent A ──── private KB A ─┐
- │                              ├──▶ agent retrieval = private KB + linked shared KBs
+ │                              ├──▶ agent retrieval = private KB + all org shared KBs
  │            ┌── shared KB X ──┘
- ├── agent B ─┤   (linked to A and B)
+ ├── agent B ─┤   (readable by A, B, and C)
  │            └── private KB B
  └── agent C ──── private KB C
 ```
 
 - **Knowledge bases are first-class.** Documents and chunks belong to a KB, not an agent;
-  an agent reaches chunks via the `agent_knowledge_bases` link table. Retrieval resolves
+  an agent reads its own private KB and every shared KB in its organization. Retrieval resolves
   the agent's full KB set, then does a top-k cosine search filtered to it.
 - **Memory** is per-agent (optionally per end-user): durable facts stored as text +
   embedding, recalled by relevance and injected into the prompt.
 - **Topics** form automatically — each question is embedded and assigned to the nearest
   topic centroid (whose centroid then shifts toward it via a running mean), or seeds a new
   cluster. Counts + recency give "most asked" with no manual tagging.
-- **Self-learning** turns endorsed answers into promoted KB knowledge and surfaces gaps;
-  **reminders** fire signed webhooks at due time (see the sections above).
-- The **async learning loop** (memory, topics, gap signal, reminder extraction) runs after
-  the response is sent, so it never adds latency to the answer.
+- **Reviewed learning** turns sanitized operator-approved answers into KB knowledge;
+  **reminders** deliver by webhook or private Telegram (see the sections above).
+- The **background learning loop** (memory, topics, gap signal, optional reminder
+  extraction) uses a PostgreSQL outbox written atomically with completed answers.
+  Memory revisions fence older jobs after a correction or forget request.
+- **Tool memory operations** commit their result and revision with the mutation,
+  preventing a crash before outer journal persistence from repeating the change.
 - **Retrieval** orders by cosine distance so the HNSW index is used, raises `ef_search`
   for the per-tenant filter, drops sub-threshold chunks, and packs under a char budget.
 
@@ -576,8 +654,11 @@ endpoint, **or** a local offline model (transformers.js) — no key required.
 | `ORG_MAX_STORED_CHARS` | no                     | live chunk-content storage ceiling                                      |
 | `RETRIEVAL_MIN_SIMILARITY` | no                 | drop chunks below this cosine similarity (default 0.2)                  |
 | `CHUNK_MAX_CHARS` / `CHUNK_OVERLAP_CHARS` | no      | chunk sizing; defaults fit the local embedder (1000 / 150)             |
+| `AGENT_TOOLS_ENABLED` | no | enable scoped built-in chat tools (default 1) |
+| `AGENT_MAX_TOOL_ROUNDS` | no | model tool rounds per turn, range 1–8 (default 4); at most 12 calls |
+| `REMINDER_CLAIM_LEASE_MS` | no | renewable reminder claim duration (default 300000) |
 | `REMINDER_SCHEDULER_ENABLED` | no               | run the reminder poller on this node (default on)                       |
-| `REMINDER_AUTO_EXTRACT` | no                    | extract reminders from chat via one LLM call/turn (default on)          |
+| `REMINDER_AUTO_EXTRACT` | no                    | opt-in passive reminder extraction (default off)          |
 | `DB_STATEMENT_TIMEOUT_MS` | no                  | server-side query timeout; 0 disables (default 30000)                   |
 | `PORT`                 | no                     | HTTP port (default 3000)                                                |
 
@@ -585,6 +666,17 @@ See [.env.example](.env.example) for the full set (retrieval, self-learning, and
 reminder tuning knobs included).
 
 ## Development
+
+The backend automatically loads the project-root `.env` before validating configuration
+(Node.js 20.12+). Copy `.env.example` to `.env` on first setup and configure
+`DATABASE_URL`. Existing shell/container variables take precedence; tests skip the
+local file to keep credentials and integrations isolated.
+
+When running the API directly with `npm run dev` or `bun run dev`, use
+`localhost` in `DATABASE_URL`: port `5433` for the Compose database, or your native
+PostgreSQL port (usually `5432`) and credentials. The hostname `db` only resolves
+inside Docker; Compose supplies that address to the containerized API automatically.
+To run only the Compose database, use `docker compose up -d db` first.
 
 ```bash
 npm install
@@ -598,16 +690,21 @@ npm run migrate    # apply migrations standalone
 Working: tenancy + org auth, agents with auto private KB, shared KBs, ingestion
 (pdf/txt/md), HNSW-indexed retrieval, per-agent LLM provider (Anthropic or any
 OpenAI-compatible endpoint), native + inbound-OpenAI-compatible chat (with streaming),
-per-agent memory, topic analytics, feedback, **per-org self-learning** (endorse → promote
-→ gap report), and **scheduled reminders** (signed webhooks, recurrence, chat
-auto-extraction).
+per-user memory, topic analytics, authenticated feedback, **reviewed learning**, scoped
+chat tools, and **recoverable reminders** (webhooks/private Telegram, timezone-aware
+recurrence, optional passive extraction).
 
 Production controls now include signed end-user identity, encrypted tenant credentials,
 explicit provider allowlists, admin-gated provisioning, per-org rate/concurrency limits,
 request-time destination revalidation, persistent token/spend/storage governance,
-Redis/Dragonfly-backed durable ingestion and learning, readiness, request IDs, structured
+Redis/Dragonfly-backed ingestion and PostgreSQL learning/publication outboxes, readiness, request IDs, structured
 request logs, queue-aware Prometheus metrics, OpenAPI 3.1, bounded shutdown, and a non-root image.
 
 Still deferred (see [TODO.md](TODO.md)): read-only shared-KB permissions, infrastructure
 egress enforcement/connection pinning, retrieval re-ranking, conversation summarization,
 distributed tracing/dashboards, and dated load, restore, and rotation drill evidence.
+
+Local automated tests verify contracts and failure recovery with mocked provider/delivery
+responses. Live model tool quality, real Telegram/webhook delivery, sustained production
+load, and deployment recovery SLOs still need dated evaluation evidence. This project
+is not yet a demonstrated autonomous self-improving system.

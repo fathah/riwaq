@@ -15,12 +15,12 @@ export async function assertChatQuota(orgId: string): Promise<void> {
     throw new QuotaExceededError('organization spend quota exceeded')
 }
 
-export async function recordChatUsage(orgId: string, inputTokens: number, outputTokens: number): Promise<void> {
+export async function recordChatUsage(orgId: string, inputTokens: number, outputTokens: number, executor: Pick<typeof db, 'insert'> = db): Promise<void> {
   const cost = Math.ceil(
     (inputTokens * env.COST_PER_MILLION_INPUT_TOKENS_MICROS +
       outputTokens * env.COST_PER_MILLION_OUTPUT_TOKENS_MICROS) / 1_000_000,
   )
-  await db
+  await executor
     .insert(organizationUsage)
     .values({ orgId, chatRequests: 1, inputTokens, outputTokens, estimatedCostMicros: cost })
     .onConflictDoUpdate({

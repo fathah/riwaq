@@ -46,12 +46,19 @@ function cacheClient<T>(cache: Map<string, CachedClient<T>>, key: string, client
 // LM Studio…) via its baseURL; `anthropic` uses the native Claude API.
 export type Provider = 'anthropic' | 'openai'
 
-export type ChatMessage = { role: 'user' | 'assistant'; content: string }
+export type ToolCall = { id: string; name: string; arguments: string }
+export type ToolDefinition = { name: string; description: string; parameters: Record<string, unknown> }
+export type ChatMessage = {
+  role: 'user' | 'assistant' | 'tool'
+  content: string
+  toolCalls?: ToolCall[]
+  toolCallId?: string
+}
 export type Usage = { inputTokens: number; outputTokens: number }
 
 // Normalized across providers so the output contract never depends on the backend.
 export type FinishReason = 'stop' | 'length' | 'tool_use' | 'content_filter' | 'other'
-export type LLMResult = { text: string; finishReason: FinishReason } & Usage
+export type LLMResult = { text: string; finishReason: FinishReason; toolCalls?: ToolCall[]; usageEstimated?: boolean } & Usage
 
 function normalizeAnthropicStop(reason: string | null): FinishReason {
   switch (reason) {
@@ -79,7 +86,7 @@ function normalizeOpenAIFinish(reason: string | null | undefined): FinishReason 
     case 'content_filter':
       return 'content_filter'
     default:
-      return 'stop'
+      return 'other'
   }
 }
 
@@ -121,6 +128,8 @@ function anthropicClient(cfg: LlmConfig): Anthropic {
     // SDK's own fetch.
     c = new Anthropic({
       apiKey: cfg.apiKey,
+      timeout: 30_000,
+      maxRetries: 1,
       ...(cfg.baseURL ? { baseURL: cfg.baseURL } : {}),
       ...(cfg.baseURL && cfg.guardEgress ? { fetch: guardedFetch } : {}),
     })
@@ -137,6 +146,8 @@ function openaiClient(cfg: LlmConfig): OpenAI {
     // Tenant-supplied endpoints go through the SSRF-guarded fetch (see above).
     c = new OpenAI({
       apiKey: cfg.apiKey,
+      timeout: 30_000,
+      maxRetries: 1,
       ...(cfg.baseURL ? { baseURL: cfg.baseURL } : {}),
       ...(cfg.baseURL && cfg.guardEgress ? { fetch: guardedFetch } : {}),
     })
@@ -151,6 +162,53 @@ type CallOpts = {
   messages: ChatMessage[]
   maxTokens?: number
   temperature?: number
+  tools?: ToolDefinition[]
+  signal?: AbortSignal
+}
+
+function openaiMessages(opts: CallOpts): OpenAI.Chat.Completions.ChatCompletionMessageParam[] {
+  return [{ role: 'system', content: opts.system }, ...opts.messages.map((m): OpenAI.Chat.Completions.ChatCompletionMessageParam => {
+    if (m.role === 'tool') return { role: 'tool', content: m.content, tool_call_id: m.toolCallId! }
+    if (m.role === 'assistant') return {
+      role: 'assistant', content: m.content || null,
+      ...(m.toolCalls?.length ? { tool_calls: m.toolCalls.map(t => ({ id: t.id, type: 'function' as const, function: { name: t.name, arguments: t.arguments } })) } : {}),
+    }
+    return { role: 'user', content: m.content }
+  })]
+}
+
+function anthropicMessages(messages: ChatMessage[]): Anthropic.MessageParam[] {
+  return messages.map((m): Anthropic.MessageParam => {
+    if (m.role === 'tool') return { role: 'user', content: [{ type: 'tool_result', tool_use_id: m.toolCallId!, content: m.content }] }
+    if (m.role === 'assistant' && m.toolCalls?.length) return {
+      role: 'assistant', content: [
+        ...(m.content ? [{ type: 'text' as const, text: m.content }] : []),
+        ...m.toolCalls.map(t => {
+          let input: unknown = {}
+          try { input = JSON.parse(t.arguments) } catch { /* malformed input is reported by the executor */ }
+          return { type: 'tool_use' as const, id: t.id, name: t.name, input }
+        }),
+      ],
+    }
+    return { role: m.role === 'assistant' ? 'assistant' : 'user', content: m.content }
+  })
+}
+
+function openaiTools(tools?: ToolDefinition[]): OpenAI.Chat.Completions.ChatCompletionTool[] | undefined {
+  return tools?.length ? tools.map(t => ({ type: 'function', function: t })) : undefined
+}
+function anthropicTools(tools?: ToolDefinition[]): Anthropic.Tool[] | undefined {
+  return tools?.length ? tools.map(t => ({ name: t.name, description: t.description, input_schema: { ...t.parameters, type: 'object' as const } })) : undefined
+}
+
+// Provider usage can be absent on a disconnect or on compatible servers. Keep a
+// visible estimate instead of silently charging zero. This is accounting, not a
+// tokenizer: callers expose usageEstimated and should reconcile provider bills.
+export function estimateTokens(text: string): number {
+  return text ? Math.max(1, Math.ceil(Buffer.byteLength(text, 'utf8') / 3)) : 0
+}
+function estimatedInput(opts: CallOpts): number {
+  return estimateTokens(opts.system + JSON.stringify(opts.messages) + JSON.stringify(opts.tools ?? []))
 }
 
 // Providers disagree on the valid temperature range (OpenAI 0..2, Anthropic 0..1).
@@ -169,17 +227,20 @@ export async function complete(opts: CallOpts): Promise<LLMResult> {
   if (config.provider === 'openai') {
     const res = await openaiClient(config).chat.completions.create({
       model: config.model,
-      messages: [{ role: 'system', content: opts.system }, ...opts.messages],
+      messages: openaiMessages(opts),
+      ...(opts.tools?.length ? { tools: openaiTools(opts.tools) } : {}),
       max_tokens: opts.maxTokens ?? 1024,
       // Some OpenAI-compatible providers default to SSE unless this is sent
       // explicitly, even for the SDK's non-streaming request path.
       stream: false,
       ...(temperature !== undefined ? { temperature } : {}),
-    })
+    }, { signal: opts.signal })
     return {
       text: res.choices[0]?.message?.content ?? '',
-      inputTokens: res.usage?.prompt_tokens ?? 0,
-      outputTokens: res.usage?.completion_tokens ?? 0,
+      inputTokens: res.usage?.prompt_tokens ?? estimatedInput(opts),
+      outputTokens: res.usage?.completion_tokens ?? estimateTokens(JSON.stringify(res.choices[0]?.message ?? '')),
+      usageEstimated: !res.usage,
+      toolCalls: res.choices[0]?.message?.tool_calls?.map(t => ({ id: t.id, name: t.function.name, arguments: t.function.arguments })),
       finishReason: normalizeOpenAIFinish(res.choices[0]?.finish_reason),
     }
   }
@@ -188,9 +249,10 @@ export async function complete(opts: CallOpts): Promise<LLMResult> {
     model: config.model,
     system: opts.system,
     max_tokens: opts.maxTokens ?? 1024,
-    messages: opts.messages,
+    messages: anthropicMessages(opts.messages),
+    ...(opts.tools?.length ? { tools: anthropicTools(opts.tools) } : {}),
     ...(temperature !== undefined ? { temperature } : {}),
-  })
+  }, { signal: opts.signal })
   const text = res.content
     .filter((b): b is Anthropic.TextBlock => b.type === 'text')
     .map((b) => b.text)
@@ -200,69 +262,152 @@ export async function complete(opts: CallOpts): Promise<LLMResult> {
     inputTokens: res.usage.input_tokens,
     outputTokens: res.usage.output_tokens,
     finishReason: normalizeAnthropicStop(res.stop_reason),
+    toolCalls: res.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use').map(t => ({ id: t.id, name: t.name, arguments: JSON.stringify(t.input) })),
   }
 }
 
-// Unified streaming handle: drain `tokens` for text deltas, then await `done`.
-export type StreamDone = Usage & { finishReason: FinishReason }
-export type LLMStream = { tokens: AsyncGenerator<string>; done: Promise<StreamDone> }
+// A snapshot is always available, including after cancellation. `done` settles in
+// finally, even when a consumer returns early or a provider errors.
+export type StreamDone = Usage & { finishReason: FinishReason; toolCalls?: ToolCall[]; usageEstimated?: boolean; completed?: boolean }
+export type LLMStream = {
+  tokens: AsyncGenerator<string>
+  done: Promise<StreamDone>
+  snapshot?: () => StreamDone
+  cancel?: () => void
+}
 
 export function streamText(opts: CallOpts): LLMStream {
   return opts.config.provider === 'openai' ? openaiStream(opts) : anthropicStream(opts)
 }
 
-function anthropicStream(opts: CallOpts): LLMStream {
+function streamState(opts: CallOpts) {
   let resolve!: (d: StreamDone) => void
-  const done = new Promise<StreamDone>((r) => (resolve = r))
-  async function* tokens(): AsyncGenerator<string> {
-    const temperature = clampTemperature('anthropic', opts.temperature)
-    const s = anthropicClient(opts.config).messages.stream({
-      model: opts.config.model,
-      system: opts.system,
-      max_tokens: opts.maxTokens ?? 1024,
-      messages: opts.messages,
-      ...(temperature !== undefined ? { temperature } : {}),
-    })
-    for await (const event of s) {
-      if (event.type === 'content_block_delta' && event.delta.type === 'text_delta') {
-        yield event.delta.text
-      }
-    }
-    const final = await s.finalMessage()
-    resolve({
-      inputTokens: final.usage.input_tokens,
-      outputTokens: final.usage.output_tokens,
-      finishReason: normalizeAnthropicStop(final.stop_reason),
-    })
+  const done = new Promise<StreamDone>(r => { resolve = r })
+  const controller = new AbortController()
+  const abort = () => controller.abort()
+  if (opts.signal?.aborted) abort()
+  opts.signal?.addEventListener('abort', abort, { once: true })
+  const state: StreamDone = { inputTokens: estimatedInput(opts), outputTokens: 0, finishReason: 'other', usageEstimated: true, completed: false }
+  const snapshot = () => ({ ...state, toolCalls: state.toolCalls?.map(t => ({ ...t })) })
+  const finish = () => {
+    opts.signal?.removeEventListener('abort', abort)
+    resolve(snapshot())
   }
-  return { tokens: tokens(), done }
+  return { state, snapshot, controller, cancel: abort, done, finish }
+}
+
+function anthropicStream(opts: CallOpts): LLMStream {
+  const shared = streamState(opts)
+  const { state, controller } = shared
+  async function* tokens(): AsyncGenerator<string> {
+    let text = ''
+    const partialCalls = new Map<number, ToolCall>()
+    let inputReported = false
+    let outputReported = false
+    try {
+      const temperature = clampTemperature('anthropic', opts.temperature)
+      const s = anthropicClient(opts.config).messages.stream({
+        model: opts.config.model,
+        system: opts.system,
+        max_tokens: opts.maxTokens ?? 1024,
+        messages: anthropicMessages(opts.messages),
+        ...(opts.tools?.length ? { tools: anthropicTools(opts.tools) } : {}),
+        ...(temperature !== undefined ? { temperature } : {}),
+      }, { signal: controller.signal })
+      for await (const event of s) {
+        if (event.type === 'message_start') {
+          state.inputTokens = event.message.usage.input_tokens
+          inputReported = true
+        }
+        if (event.type === 'content_block_start' && event.content_block.type === 'tool_use') {
+          partialCalls.set(event.index, { id: event.content_block.id, name: event.content_block.name, arguments: '' })
+        }
+        if (event.type === 'content_block_delta') {
+          if (event.delta.type === 'input_json_delta') {
+            const call = partialCalls.get(event.index)
+            if (call) {
+              call.arguments += event.delta.partial_json
+              if (call.arguments.length > 16_000) throw new Error('Tool arguments exceed limit')
+            }
+          }
+          if (event.delta.type === 'text_delta') {
+            text += event.delta.text
+            state.outputTokens = estimateTokens(text + JSON.stringify([...partialCalls.values()]))
+            yield event.delta.text
+          }
+        }
+        if (event.type === 'message_delta') {
+          state.outputTokens = event.usage.output_tokens
+          outputReported = true
+          state.finishReason = normalizeAnthropicStop(event.delta.stop_reason)
+        }
+      }
+      const final = await s.finalMessage()
+      state.inputTokens = final.usage.input_tokens
+      state.outputTokens = final.usage.output_tokens
+      state.finishReason = normalizeAnthropicStop(final.stop_reason)
+      state.toolCalls = final.content.filter((b): b is Anthropic.ToolUseBlock => b.type === 'tool_use')
+        .map(t => ({ id: t.id, name: t.name, arguments: JSON.stringify(t.input) }))
+      state.usageEstimated = false
+      state.completed = true
+    } finally {
+      if (!state.completed) {
+        if (!outputReported) state.outputTokens = estimateTokens(text + [...partialCalls.values()].map(t => t.arguments).join(''))
+        state.usageEstimated = !(inputReported && outputReported)
+        controller.abort()
+      }
+      shared.finish()
+    }
+  }
+  return { tokens: tokens(), done: shared.done, snapshot: shared.snapshot, cancel: shared.cancel }
 }
 
 function openaiStream(opts: CallOpts): LLMStream {
-  let resolve!: (d: StreamDone) => void
-  const done = new Promise<StreamDone>((r) => (resolve = r))
+  const shared = streamState(opts)
+  const { state, controller } = shared
   async function* tokens(): AsyncGenerator<string> {
-    const temperature = clampTemperature('openai', opts.temperature)
-    const stream = await openaiClient(opts.config).chat.completions.create({
-      model: opts.config.model,
-      messages: [{ role: 'system', content: opts.system }, ...opts.messages],
-      max_tokens: opts.maxTokens ?? 1024,
-      ...(temperature !== undefined ? { temperature } : {}),
-      stream: true,
-      stream_options: { include_usage: true },
-    })
-    let d: StreamDone = { inputTokens: 0, outputTokens: 0, finishReason: 'stop' }
-    for await (const chunk of stream) {
-      const delta = chunk.choices[0]?.delta?.content
-      if (delta) yield delta
-      const fr = chunk.choices[0]?.finish_reason
-      if (fr) d.finishReason = normalizeOpenAIFinish(fr)
-      if (chunk.usage) {
-        d.inputTokens = chunk.usage.prompt_tokens
-        d.outputTokens = chunk.usage.completion_tokens
+    let text = ''
+    const calls = new Map<number, ToolCall>()
+    let reported = false
+    try {
+      const temperature = clampTemperature('openai', opts.temperature)
+      const stream = await openaiClient(opts.config).chat.completions.create({
+        model: opts.config.model,
+        messages: openaiMessages(opts),
+        max_tokens: opts.maxTokens ?? 1024,
+        ...(opts.tools?.length ? { tools: openaiTools(opts.tools) } : {}),
+        ...(temperature !== undefined ? { temperature } : {}),
+        stream: true,
+        stream_options: { include_usage: true },
+      }, { signal: controller.signal })
+      for await (const chunk of stream) {
+        for (const t of chunk.choices[0]?.delta?.tool_calls ?? []) {
+          const current = calls.get(t.index) ?? { id: '', name: '', arguments: '' }
+          if (t.id) current.id = t.id
+          if (t.function?.name) current.name += t.function.name
+          if (t.function?.arguments) current.arguments += t.function.arguments
+          if (current.arguments.length > 16_000 || current.name.length > 100 || calls.size > 12) throw new Error('Tool arguments exceed limit')
+          calls.set(t.index, current)
+        }
+        const delta = chunk.choices[0]?.delta?.content
+        if (delta) text += delta
+        if (!reported) state.outputTokens = estimateTokens(text + [...calls.values()].map(t => t.arguments).join(''))
+        const fr = chunk.choices[0]?.finish_reason
+        if (fr) state.finishReason = normalizeOpenAIFinish(fr)
+        if (chunk.usage) {
+          state.inputTokens = chunk.usage.prompt_tokens
+          state.outputTokens = chunk.usage.completion_tokens
+          state.usageEstimated = false
+          reported = true
+        }
+        if (delta) yield delta
       }
+      state.toolCalls = [...calls.values()]
+      state.completed = state.finishReason !== 'other'
+    } finally {
+      if (!state.completed) controller.abort()
+      shared.finish()
     }
-    resolve(d)
   }
-  return { tokens: tokens(), done }
+  return { tokens: tokens(), done: shared.done, snapshot: shared.snapshot, cancel: shared.cancel }
 }

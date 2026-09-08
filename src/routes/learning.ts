@@ -9,6 +9,7 @@ import {
   approveLearnedAnswer,
   rejectLearnedAnswer,
   getLearningReport,
+  retryLearnedAnswer,
 } from '../services/learning'
 import type { AppEnv } from '../types'
 
@@ -17,8 +18,21 @@ import type { AppEnv } from '../types'
 // reject learned knowledge.
 export const learningRoute = new Hono<AppEnv>()
 learningRoute.use('*', orgAuth)
+// Management endpoints expose raw review material and authorize publication.
+// Reject end-user scoped proxy requests even when they carry the org transport key.
+learningRoute.use('*', async (c, next) => {
+  const isManagement = /^\/agents\/[^/]+\/(?:learned-answers(?:\/|$)|analytics\/learning$)/.test(c.req.path)
+  if (isManagement && c.req.header('x-end-user-token')) return c.json({ error: 'operator access required' }, 403)
+  await next()
+})
 
-const statusSchema = z.enum(['pending', 'approved', 'rejected']).optional()
+const reviewSchema = z.object({
+  question: z.string().trim().min(1).max(20_000),
+  answer: z.string().trim().min(1).max(20_000),
+  confirmShared: z.literal(true),
+})
+
+const statusSchema = z.enum(['pending', 'publishing', 'approved', 'rejected']).optional()
 
 // The learning report: knowledge gaps, answer coverage, learned-answer pipeline.
 learningRoute.get('/agents/:id/analytics/learning', async (c) => {
@@ -46,9 +60,11 @@ learningRoute.post('/agents/:id/learned-answers/:laId/approve', async (c) => {
   const laId = c.req.param('laId')
   if (!isUuid(laId)) return c.json({ error: 'learned answer not found' }, 404)
 
-  const result = await approveLearnedAnswer(agent.id, laId)
+  const parsed = reviewSchema.safeParse(await c.req.json().catch(() => ({})))
+  if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400)
+  const result = await approveLearnedAnswer(agent.id, laId, parsed.data)
   if (result === 'noop') return c.json({ error: 'no pending learned answer with that id' }, 404)
-  return c.json({ ok: true, status: 'approved' })
+  return c.json({ ok: true, status: 'publishing' }, 202)
 })
 
 // Operator rejects a candidate → never re-clustered or promoted.
@@ -61,4 +77,15 @@ learningRoute.post('/agents/:id/learned-answers/:laId/reject', async (c) => {
   const ok = await rejectLearnedAnswer(agent.id, laId)
   if (!ok) return c.json({ error: 'no pending learned answer with that id' }, 404)
   return c.json({ ok: true, status: 'rejected' })
+})
+
+// Retry the saved reviewed publication; leases prevent overlapping attempts.
+learningRoute.post('/agents/:id/learned-answers/:laId/retry', async (c) => {
+  const agent = await getAgentInOrg(c.req.param('id'), c.get('orgId'))
+  if (!agent) return c.json({ error: 'agent not found' }, 404)
+  const laId = c.req.param('laId')
+  if (!isUuid(laId)) return c.json({ error: 'learned answer not found' }, 404)
+  const ok = await retryLearnedAnswer(agent.id, laId)
+  if (!ok) return c.json({ error: 'publication is not retryable or is already in progress' }, 409)
+  return c.json({ ok: true, status: 'publishing' }, 202)
 })

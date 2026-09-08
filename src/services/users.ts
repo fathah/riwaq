@@ -182,6 +182,18 @@ export async function connectEndUser(input: {
       const orgAgents = await tx.select({ id: agents.id }).from(agents).where(eq(agents.orgId, input.orgId))
       const agentIds = orgAgents.map((agent) => agent.id)
       if (agentIds.length > 0) {
+        // Fence queued and in-flight extraction for both identities before moving
+        // their facts. Keep the old tombstone so delayed jobs cannot recreate it.
+        for (const agentId of [...agentIds].sort()) {
+          for (const userId of [mergedFrom, input.userId].sort()) {
+            await tx.execute(sql`
+              INSERT INTO memory_state (agent_id, end_user_id, revision)
+              VALUES (${agentId}, ${userId}, 1)
+              ON CONFLICT (agent_id, end_user_id) DO UPDATE
+              SET revision = memory_state.revision + 1, updated_at = now()
+            `)
+          }
+        }
         await tx
           .update(conversations)
           .set({ endUserId: input.userId })
@@ -196,12 +208,16 @@ export async function connectEndUser(input: {
         .set({ endUserId: input.userId, updatedAt: new Date() })
         .where(and(eq(reminders.orgId, input.orgId), eq(reminders.endUserId, mergedFrom)))
       await tx.execute(sql`
-        INSERT INTO learned_answer_votes (learned_answer_id, end_user_id, created_at)
-        SELECT vote.learned_answer_id, ${input.userId}, vote.created_at
+        INSERT INTO learned_answer_votes (learned_answer_id, end_user_id, created_at, source_message_ids)
+        SELECT vote.learned_answer_id, ${input.userId}, vote.created_at, vote.source_message_ids
         FROM learned_answer_votes vote
         JOIN learned_answers answer ON answer.id = vote.learned_answer_id
         WHERE answer.org_id = ${input.orgId} AND vote.end_user_id = ${mergedFrom}
-        ON CONFLICT (learned_answer_id, end_user_id) DO NOTHING
+        ON CONFLICT (learned_answer_id, end_user_id) DO UPDATE
+        SET source_message_ids = (
+          SELECT COALESCE(jsonb_agg(DISTINCT source.value), '[]'::jsonb)
+          FROM jsonb_array_elements(learned_answer_votes.source_message_ids || EXCLUDED.source_message_ids) AS source(value)
+        )
       `)
       await tx.execute(sql`
         DELETE FROM learned_answer_votes vote
@@ -209,6 +225,12 @@ export async function connectEndUser(input: {
         WHERE answer.id = vote.learned_answer_id
           AND answer.org_id = ${input.orgId}
           AND vote.end_user_id = ${mergedFrom}
+      `)
+      await tx.execute(sql`
+        UPDATE learned_answers answer
+        SET distinct_user_count = (SELECT count(*) FROM learned_answer_votes vote WHERE vote.learned_answer_id = answer.id),
+            updated_at = now()
+        WHERE answer.org_id = ${input.orgId}
       `)
       await tx
         .update(endUserIdentities)

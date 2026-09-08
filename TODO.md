@@ -1,4 +1,4 @@
-# Riwaq A+ Production Checklist
+# Riwaq implementation and validation backlog
 
 This is the active, evidence-based backlog. An item is complete only when the code,
 automated tests, production configuration, and operator documentation agree.
@@ -15,20 +15,29 @@ automated tests, production configuration, and operator documentation agree.
 
 ## P1 — contract and reliability
 
-- [x] Redis/Dragonfly-backed durable ingestion and learning queues
+- [x] Redis/Dragonfly-backed ingestion and PostgreSQL outboxes for completed-turn learning and reviewed publication
 - [x] Retry/idempotency protection for ingestion and learning
 - [x] Bounded graceful shutdown and readiness checks
 - [x] Versioned OpenAPI 3.1 contract served by the API
 - [x] Contract smoke test covering native and OpenAI-compatible paths
 - [x] Queue dependency health in readiness and operational metrics
 - [x] Fresh migration-chain coverage through the newest schema
+- [x] Authenticated answer feedback with persisted message IDs and incomplete-answer rejection
+- [x] Explicit review of exact sanitized knowledge text; endorsements never auto-publish
+- [x] Recoverable publication and reminder claims with operator retry paths
+- [x] Timezone-aware reminders with stable occurrence IDs and private Telegram delivery
+- [x] Scoped reminder/memory/knowledge tools with bounded execution and a durable action journal
+- [x] Memory revision protection against older background jobs restoring corrected/deleted facts
+- [x] Separate retrieval coverage from answer feedback in API and console
 
 ## P2 — production assurance
 
 - [x] Request IDs, structured request logs, and protected process metrics
 - [x] Non-root, production-only container and private DB/cache networking
-- [ ] Provider and streaming compatibility matrix
-- [ ] Load, restart, retry, and forced-shutdown test evidence
+- [ ] Live-provider tool and streaming compatibility matrix (automated adapter tests are not live-provider evidence)
+- [ ] Real Telegram/webhook end-to-end delivery and receiver deduplication evaluation
+- [ ] Dated load, restart, retry, and forced-shutdown deployment evidence
+- [ ] Labeled evaluations for answer correctness, retrieval quality, memory corrections, privacy, and task success
 - [ ] Traces, dashboards, alert rules, and measurable SLOs
 - [x] Backup/restore and credential-rotation runbooks
 - [x] CI release gate: typecheck, tests, audit, Compose validation, image build
@@ -47,10 +56,12 @@ automated tests, production configuration, and operator documentation agree.
   - Ship signed macOS and Windows installers that require no Node.js, Docker, or developer tools
   - Move backend components to Rust only when profiling demonstrates a worthwhile benefit
 
-## A+ exit criteria
+## Deployment acceptance criteria
 
 - [ ] No open P0 or P1 item
 - [ ] All release-gate commands pass from a clean checkout
 - [ ] Production deployment has enforced network egress policy
 - [ ] Load/failure results meet documented SLOs
 - [ ] Restore and key-rotation drills have dated evidence
+- [ ] Legacy learned publications have been reviewed after migration quarantine
+- [ ] No unresolved failures in learning/publication outboxes or reminder delivery

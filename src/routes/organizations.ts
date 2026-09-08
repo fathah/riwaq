@@ -127,15 +127,13 @@ organizationsRoute.get('/organizations/usage', orgAuth, async (c) => {
   return c.json(await getUsageSnapshot(c.get('orgId')))
 })
 
-// AUTHED: self-learning policy. `autoPromoteThreshold` = number of DISTINCT end
-// users who must endorse a learned answer before it is auto-promoted into the
-// agent's knowledge base. 0 = operator approval only.
-const learningSchema = z.object({ autoPromoteThreshold: z.number().int().min(0) })
+// Compatibility endpoint: raw user conversations always require explicit review.
+const learningSchema = z.object({ autoPromoteThreshold: z.literal(0) })
 
 organizationsRoute.put('/organizations/learning', orgAuth, async (c) => {
   const orgId = c.get('orgId')
   const parsed = learningSchema.safeParse(await c.req.json().catch(() => ({})))
-  if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400)
+  if (!parsed.success) return c.json({ error: 'Automatic publication is disabled. Set autoPromoteThreshold to 0 and review the exact shared text before publishing.' }, 400)
 
   const [org] = await db
     .update(organizations)

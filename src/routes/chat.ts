@@ -16,7 +16,8 @@ chatRoute.use('*', orgAuth)
 const chatSchema = z.object({
   conversationId: z.string().uuid().optional(),
   endUserId: z.string().min(1).optional(),
-  message: z.string().min(1),
+  message: z.string().min(1).max(20_000),
+  timezone: z.string().max(100).optional(),
 })
 
 // Native contract (our own shape, in and out). `?format=openai` projects the same
@@ -47,6 +48,7 @@ chatRoute.post('/agents/:id/chat', async (c) => {
     agent,
     endUserId,
     message: parsed.data.message,
+    timezone: parsed.data.timezone,
     ...(parsed.data.conversationId ? { conversationId: parsed.data.conversationId } : {}),
   }
 
@@ -65,8 +67,10 @@ chatRoute.post('/agents/:id/chat', async (c) => {
   if (c.req.query('stream') === '1') {
     const ser = createStreamSerializer(format, { model: agent.id, includeUsage: true })
     return streamSSE(c, async (sse) => {
+      const controller = new AbortController()
+      sse.onAbort(() => controller.abort())
       try {
-        for await (const ev of streamPrepared(prepared)) {
+        for await (const ev of streamPrepared(prepared, { signal: controller.signal })) {
           for (const frame of ser.frames(ev)) await sse.writeSSE(frame)
         }
       } catch (err) {
@@ -77,7 +81,7 @@ chatRoute.post('/agents/:id/chat', async (c) => {
   }
 
   try {
-    const result = await runPrepared(prepared)
+    const result = await runPrepared(prepared, { signal: c.req.raw.signal })
     return c.json(serializeResult(result, format, agent.id) as object)
   } catch (err) {
     console.error('[chat] model request failed', err)

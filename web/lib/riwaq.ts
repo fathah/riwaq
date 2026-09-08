@@ -44,6 +44,11 @@ export type AgentDetail = Agent & {
   }
 }
 
+export type AgentCapabilities = {
+  enabled: boolean
+  tools: Array<{ name: string; description: string }>
+}
+
 export type AgentChannel = {
   id: string
   agentId: string
@@ -137,11 +142,79 @@ export type ChatCitation = {
 
 export type ChatResult = {
   conversationId: string
+  messageId: string
   answer: string
   citations: ChatCitation[]
   model: string
   usage: { inputTokens: number; outputTokens: number }
   finishReason: string
+  actions?: Array<{ name: string; status: 'ok' | 'error'; summary: string }>
+  usageEstimated?: boolean
+}
+
+export type LearningStatus = 'pending' | 'publishing' | 'approved' | 'rejected'
+
+export type LearnedAnswer = {
+  id: string
+  question: string
+  answer: string
+  status: LearningStatus
+  distinctUserCount: number
+  publishedQuestion: string | null
+  publishedAnswer: string | null
+  publicationError: string | null
+  publicationAttempts: number
+  promotedDocumentId: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export type LearningReport = {
+  retrievalCoverage: { totalQuestions: number; covered: number; uncovered: number; coverageRate: number | null }
+  gaps: Array<{ topic: string; count: number; avgSimilarity: number }>
+  learned: Record<LearningStatus, number>
+}
+
+export type ReminderStatus = 'scheduled' | 'firing' | 'completed' | 'error' | 'cancelled'
+export type ReminderRecurrence = 'daily' | 'weekly' | 'monthly' | 'yearly'
+export type Reminder = {
+  id: string
+  endUserId: string | null
+  title: string
+  message: string | null
+  prompt: string | null
+  dueAt: string
+  timezone: string
+  scheduledFor: string
+  recurrence: ReminderRecurrence | null
+  status: ReminderStatus
+  source: 'api' | 'auto' | 'tool'
+  nextFireAt: string
+  claimUntil: string | null
+  attemptCount: number
+  fireCount: number
+  lastFiredAt: string | null
+  createdAt: string
+  updatedAt: string
+}
+
+export type ReminderDelivery = {
+  id: string
+  status: 'ok' | 'failed' | 'skipped'
+  responseCode: number | null
+  error: string | null
+  message: string | null
+  firedAt: string
+}
+
+export type CreateReminderInput = {
+  title: string
+  message: string
+  dueAt: string
+  timezone: string
+  recurrence: ReminderRecurrence | null
+  endUserId?: string
+  idempotencyKey?: string
 }
 
 export class RiwaqApiError extends Error {
@@ -243,6 +316,10 @@ export function getAgent(agentId: string) {
   return request<AgentDetail>(`/agents/${encodeURIComponent(agentId)}`)
 }
 
+export function getAgentCapabilities(agentId: string) {
+  return request<AgentCapabilities>(`/agents/${encodeURIComponent(agentId)}/capabilities`)
+}
+
 export function getChannels() {
   return request<AgentChannel[]>('/channels')
 }
@@ -318,7 +395,7 @@ export function deleteKnowledgeDocument(knowledgeBaseId: string, documentId: str
   return request<{ ok: true }>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents/${encodeURIComponent(documentId)}`, { method: 'DELETE' })
 }
 
-export async function chatWithAgent(agentId: string, input: { message: string; conversationId?: string }) {
+export async function chatWithAgent(agentId: string, input: { message: string; conversationId?: string; timezone?: string }) {
   const selectedOrganizationId = await getSelectedOrganizationId()
   const organizationId = selectedOrganizationId ?? (await getOrganization()).id
   return organizationAdminRequest<ChatResult>(organizationId, `/agents/${encodeURIComponent(agentId)}/chat`, {
@@ -328,8 +405,62 @@ export async function chatWithAgent(agentId: string, input: { message: string; c
       message: input.message,
       endUserId: 'riwaq-console-playground',
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
+      ...(input.timezone ? { timezone: input.timezone } : {}),
     }),
   })
+}
+
+export async function ratePlaygroundMessage(messageId: string, rating: 'up' | 'down') {
+  const selectedOrganizationId = await getSelectedOrganizationId()
+  const organizationId = selectedOrganizationId ?? (await getOrganization()).id
+  return organizationAdminRequest<{ ok: true }>(organizationId, `/messages/${encodeURIComponent(messageId)}/feedback`, {
+    method: 'POST',
+    body: JSON.stringify({ rating }),
+  })
+}
+
+export function getLearnedAnswers(agentId: string, status?: LearningStatus, offset = 0, limit = 50) {
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset), ...(status ? { status } : {}) })
+  return request<LearnedAnswer[]>(`/agents/${encodeURIComponent(agentId)}/learned-answers?${query}`)
+}
+
+export function getLearningReport(agentId: string) {
+  return request<LearningReport>(`/agents/${encodeURIComponent(agentId)}/analytics/learning`)
+}
+
+export function approveLearnedAnswer(agentId: string, answerId: string, input: { question: string; answer: string; confirmShared: true }) {
+  return request<{ ok: true; status: 'publishing' | 'approved' }>(`/agents/${encodeURIComponent(agentId)}/learned-answers/${encodeURIComponent(answerId)}/approve`, {
+    method: 'POST', body: JSON.stringify(input),
+  })
+}
+
+export function rejectLearnedAnswer(agentId: string, answerId: string) {
+  return request<{ ok: true }>(`/agents/${encodeURIComponent(agentId)}/learned-answers/${encodeURIComponent(answerId)}/reject`, { method: 'POST' })
+}
+
+export function retryLearnedAnswer(agentId: string, answerId: string) {
+  return request<{ ok: true; status: 'publishing' | 'approved' }>(`/agents/${encodeURIComponent(agentId)}/learned-answers/${encodeURIComponent(answerId)}/retry`, { method: 'POST' })
+}
+
+export function getReminders(agentId: string, status?: ReminderStatus, offset = 0, limit = 50) {
+  const query = new URLSearchParams({ limit: String(limit), offset: String(offset), ...(status ? { status } : {}) })
+  return request<Reminder[]>(`/agents/${encodeURIComponent(agentId)}/reminders?${query}`)
+}
+
+export function createReminder(agentId: string, input: CreateReminderInput) {
+  return request<Reminder>(`/agents/${encodeURIComponent(agentId)}/reminders`, { method: 'POST', body: JSON.stringify(input) })
+}
+
+export function cancelReminder(agentId: string, reminderId: string) {
+  return request<{ ok: true }>(`/agents/${encodeURIComponent(agentId)}/reminders/${encodeURIComponent(reminderId)}`, { method: 'DELETE' })
+}
+
+export function retryReminder(agentId: string, reminderId: string) {
+  return request<{ ok: true }>(`/agents/${encodeURIComponent(agentId)}/reminders/${encodeURIComponent(reminderId)}/retry`, { method: 'POST' })
+}
+
+export function getReminderDeliveries(agentId: string, reminderId: string) {
+  return request<ReminderDelivery[]>(`/agents/${encodeURIComponent(agentId)}/reminders/${encodeURIComponent(reminderId)}/deliveries?limit=50`)
 }
 
 export function createAgent(input: { name: string; systemPrompt?: string; provider?: string; model?: string }) {

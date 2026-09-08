@@ -346,6 +346,7 @@ export async function processChannelEvent(eventId: string): Promise<void> {
             endUserId,
             message: message.text,
             conversationId,
+            requestKey: `channel:${eventId}`,
           })
           responseText = (await runPrepared(prepared)).answer
         } finally {

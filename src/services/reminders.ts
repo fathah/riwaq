@@ -1,15 +1,21 @@
-import { and, desc, eq, inArray, lte } from 'drizzle-orm'
+import { createHash, randomUUID } from 'node:crypto'
+import { and, desc, eq, gte, inArray, isNull, lt, lte, or, sql } from 'drizzle-orm'
 import { db } from '../db/client'
-import { agents, organizations, reminderDeliveries, reminders } from '../db/schema'
+import { agentChannels, agents, channelSessions, endUserIdentities, endUsers, organizations, reminderDeliveries, reminders } from '../db/schema'
 import { complete, type Usage } from '../lib/llm'
 import { resolveLlmConfig } from './llm-config'
 import { recordChatUsage } from './usage'
 import { decryptSecret } from '../lib/crypto'
 import { postSignedWebhook } from '../lib/webhook'
+import { sendTelegramMessage } from '../lib/telegram'
+import { nextReminderOccurrence, parseReminderDateTime, validTimezone, type Recurrence } from '../lib/reminder-time'
 import { env } from '../env'
 
-export type Recurrence = 'daily' | 'weekly' | 'monthly' | 'yearly'
-type ReminderRow = typeof reminders.$inferSelect
+export type { Recurrence } from '../lib/reminder-time'
+export type ReminderRow = typeof reminders.$inferSelect
+export type ReminderScope = { orgId: string; agentId: string; endUserId: string }
+export class ReminderInputError extends Error {}
+const activeStatuses = ['scheduled', 'firing', 'error']
 
 export type CreateReminderInput = {
   orgId: string
@@ -19,350 +25,329 @@ export type CreateReminderInput = {
   message?: string
   prompt?: string
   dueAt: Date
+  timezone?: string
   recurrence?: Recurrence | null
-  source?: 'api' | 'auto'
+  source?: 'api' | 'auto' | 'tool'
+  idempotencyKey?: string
+  sourceTurnId?: string
+}
+
+function idempotencyHash(input: CreateReminderInput): string | null {
+  return input.idempotencyKey ? createHash('sha256').update(JSON.stringify([
+    input.orgId, input.agentId, input.endUserId ?? null, input.source ?? 'api', input.idempotencyKey,
+  ])).digest('hex') : null
 }
 
 export async function createReminder(input: CreateReminderInput): Promise<ReminderRow> {
-  const [row] = await db
-    .insert(reminders)
-    .values({
-      orgId: input.orgId,
-      agentId: input.agentId,
-      endUserId: input.endUserId ?? null,
-      title: input.title,
-      message: input.message ?? null,
-      prompt: input.prompt ?? null,
-      dueAt: input.dueAt,
-      recurrence: input.recurrence ?? null,
-      source: input.source ?? 'api',
-      nextFireAt: input.dueAt, // the scheduler works off next_fire_at
-    })
-    .returning()
-  return row!
+  const timezone = input.timezone ?? 'UTC'
+  if (!input.title.trim() || input.title.length > 200) throw new ReminderInputError('title must contain 1–200 characters')
+  if (!validTimezone(timezone)) throw new ReminderInputError('timezone must be a valid IANA timezone')
+  if (!Number.isFinite(input.dueAt.getTime())) throw new ReminderInputError('dueAt must be a valid date')
+  if ((input.message?.length ?? 0) > 4000 || (input.prompt?.length ?? 0) > 4000) throw new ReminderInputError('reminder body must be at most 4000 characters')
+  if (input.recurrence && !['daily', 'weekly', 'monthly', 'yearly'].includes(input.recurrence)) throw new ReminderInputError('invalid recurrence')
+  const idempotencyKey = idempotencyHash(input)
+  return db.transaction(async (tx) => {
+    // Serialize creation for this owner so concurrent requests cannot exceed the cap.
+    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${JSON.stringify([input.orgId, input.agentId, input.endUserId ?? null])}, 0))`)
+    const [agent] = await tx.select({ id: agents.id }).from(agents).where(and(eq(agents.id, input.agentId), eq(agents.orgId, input.orgId))).limit(1)
+    if (!agent) throw new ReminderInputError('agent not found')
+    if (idempotencyKey) {
+      const [existing] = await tx.select().from(reminders).where(eq(reminders.idempotencyKey, idempotencyKey)).limit(1)
+      if (existing) return existing
+    }
+    if (input.dueAt.getTime() <= Date.now()) throw new ReminderInputError('dueAt must be in the future')
+    if (input.endUserId) {
+      const [count] = await tx.select({ total: sql<number>`count(*)::int` }).from(reminders).where(and(
+        eq(reminders.orgId, input.orgId), eq(reminders.agentId, input.agentId), eq(reminders.endUserId, input.endUserId), inArray(reminders.status, activeStatuses),
+      ))
+      if ((count?.total ?? 0) >= env.REMINDER_MAX_PER_USER) throw new ReminderInputError('active reminder limit reached')
+      await tx.insert(endUsers).values({ orgId: input.orgId, id: input.endUserId }).onConflictDoNothing()
+    }
+    const [row] = await tx.insert(reminders).values({
+      orgId: input.orgId, agentId: input.agentId, endUserId: input.endUserId ?? null,
+      title: input.title.trim(), message: input.message ?? (input.prompt ? null : input.title.trim()), prompt: input.prompt ?? null,
+      dueAt: input.dueAt, scheduledFor: input.dueAt, nextFireAt: input.dueAt, timezone,
+      recurrence: input.recurrence ?? null, source: input.source ?? 'api', idempotencyKey, sourceTurnId: input.sourceTurnId ?? null,
+    }).returning()
+    return row!
+  })
+}
+
+export async function createUserReminder(input: CreateReminderInput & ReminderScope): Promise<ReminderRow> {
+  const [org] = await db.select({ url: organizations.webhookUrl, secret: organizations.webhookSecret }).from(organizations)
+    .where(eq(organizations.id, input.orgId)).limit(1)
+  const telegram = org?.url ? null : await privateTelegramDestination(input)
+  if (!(org?.url && org.secret) && !telegram) {
+    throw new ReminderInputError('No delivery route is available. Open a private chat with this agent’s connected Telegram bot and send a message, or ask your organization to configure a reminder webhook, then try again.')
+  }
+  return createReminder({ ...input, source: 'tool' })
 }
 
 export async function listReminders(agentId: string, status: string | undefined, limit: number, offset: number) {
-  const where = status
-    ? and(eq(reminders.agentId, agentId), eq(reminders.status, status))
-    : eq(reminders.agentId, agentId)
-  return db.select().from(reminders).where(where).orderBy(reminders.nextFireAt).limit(limit).offset(offset)
+  return db.select().from(reminders).where(and(eq(reminders.agentId, agentId), status ? eq(reminders.status, status) : undefined))
+    .orderBy(reminders.scheduledFor).limit(limit).offset(offset)
+}
+
+function userScope(scope: ReminderScope) {
+  return and(eq(reminders.orgId, scope.orgId), eq(reminders.agentId, scope.agentId), eq(reminders.endUserId, scope.endUserId))
+}
+
+export async function listUserReminders(scope: ReminderScope, status?: string, limit = 50): Promise<ReminderRow[]> {
+  return db.select().from(reminders).where(and(userScope(scope), status ? eq(reminders.status, status) : inArray(reminders.status, activeStatuses)))
+    .orderBy(reminders.scheduledFor).limit(Math.max(1, Math.min(limit, 100)))
 }
 
 export async function getReminder(agentId: string, id: string) {
-  const [row] = await db
-    .select()
-    .from(reminders)
-    .where(and(eq(reminders.id, id), eq(reminders.agentId, agentId)))
-    .limit(1)
+  const [row] = await db.select().from(reminders).where(and(eq(reminders.id, id), eq(reminders.agentId, agentId))).limit(1)
   return row ?? null
 }
 
-/** Cancel a reminder (only a live one). Completed/cancelled rows are left as-is. */
-export async function cancelReminder(agentId: string, id: string): Promise<boolean> {
-  const cancelled = await db
-    .update(reminders)
-    .set({ status: 'cancelled', updatedAt: new Date() })
-    .where(and(eq(reminders.id, id), eq(reminders.agentId, agentId), inArray(reminders.status, ['scheduled', 'error'])))
+export async function cancelReminder(agentId: string, id: string, scope?: ReminderScope): Promise<boolean> {
+  const cancelled = await db.update(reminders).set({ status: 'cancelled', claimUntil: null, claimToken: null, updatedAt: new Date() })
+    .where(and(eq(reminders.id, id), eq(reminders.agentId, agentId), inArray(reminders.status, activeStatuses), scope ? userScope(scope) : undefined))
     .returning({ id: reminders.id })
   return cancelled.length > 0
 }
 
+export async function cancelUserReminder(scope: ReminderScope, id: string): Promise<boolean> {
+  if (await cancelReminder(scope.agentId, id, scope)) return true
+  // A repeated tool call after an interrupted turn must report the same result.
+  const [cancelled] = await db.select({ id: reminders.id }).from(reminders)
+    .where(and(userScope(scope), eq(reminders.id, id), eq(reminders.status, 'cancelled'))).limit(1)
+  return !!cancelled
+}
+
+export async function retryReminder(agentId: string, id: string): Promise<boolean> {
+  const now = new Date()
+  const retried = await db.update(reminders).set({
+    status: 'scheduled', attemptCount: 0, nextFireAt: now, claimUntil: null, claimToken: null, updatedAt: now,
+  }).where(and(eq(reminders.id, id), eq(reminders.agentId, agentId), or(eq(reminders.status, 'error'),
+    and(eq(reminders.status, 'firing'), or(isNull(reminders.claimUntil), lte(reminders.claimUntil, now))),
+  ))).returning({ id: reminders.id })
+  return retried.length > 0
+}
+
 export async function listDeliveries(reminderId: string, limit: number, offset: number) {
-  return db
-    .select()
-    .from(reminderDeliveries)
-    .where(eq(reminderDeliveries.reminderId, reminderId))
-    .orderBy(desc(reminderDeliveries.firedAt))
-    .limit(limit)
-    .offset(offset)
+  return db.select().from(reminderDeliveries).where(eq(reminderDeliveries.reminderId, reminderId))
+    .orderBy(desc(reminderDeliveries.firedAt)).limit(limit).offset(offset)
 }
 
-// ---------------------------------------------------------------------------
-// Scheduler
-// ---------------------------------------------------------------------------
-
-/** Next occurrence strictly after `now`, so a backlog can't cause a fire storm. */
-function advance(base: Date, recurrence: Recurrence, now: Date): Date {
-  let d = step(base, recurrence)
-  while (d.getTime() <= now.getTime()) d = step(d, recurrence)
-  return d
+function ownedClaim(r: ReminderRow) {
+  return and(eq(reminders.id, r.id), eq(reminders.status, 'firing'), eq(reminders.claimToken, r.claimToken!), gte(reminders.claimUntil, new Date()))
 }
 
-function step(base: Date, recurrence: Recurrence): Date {
-  const d = new Date(base.getTime())
-  if (recurrence === 'daily') d.setUTCDate(d.getUTCDate() + 1)
-  else if (recurrence === 'weekly') d.setUTCDate(d.getUTCDate() + 7)
-  else if (recurrence === 'monthly') d.setUTCMonth(d.getUTCMonth() + 1)
-  else if (recurrence === 'yearly') d.setUTCFullYear(d.getUTCFullYear() + 1)
-  return d
-}
-
-/**
- * Claim and fire every due reminder. Claiming uses `FOR UPDATE SKIP LOCKED` so
- * multiple API replicas can run the poller without double-firing. Returns how many
- * were fired. Safe to call directly (tests) or from the interval loop.
- */
-export async function runReminderTick(): Promise<number> {
-  const claimed = await claimDue(env.REMINDER_BATCH)
-  for (const r of claimed) {
-    try {
-      await fireReminder(r)
-    } catch (err) {
-      console.error('[reminders] fire failed', r.id, err)
-      await onFireFailure(r).catch(() => {})
-    }
-  }
-  return claimed.length
-}
-
-async function claimDue(limit: number): Promise<ReminderRow[]> {
+/** Claim one at a time so a large batch never lets waiting claims expire. */
+async function claimDue(): Promise<ReminderRow | null> {
+  const now = new Date()
   return db.transaction(async (tx) => {
-    const due = await tx
-      .select({ id: reminders.id })
-      .from(reminders)
-      .where(and(eq(reminders.status, 'scheduled'), lte(reminders.nextFireAt, new Date())))
-      .orderBy(reminders.nextFireAt)
-      .limit(limit)
-      .for('update', { skipLocked: true })
-    if (due.length === 0) return []
-    return tx
-      .update(reminders)
-      .set({ status: 'firing', updatedAt: new Date() })
-      .where(inArray(reminders.id, due.map((d) => d.id)))
-      .returning()
+    const expired = and(eq(reminders.status, 'firing'), or(isNull(reminders.claimUntil), lte(reminders.claimUntil, now)))
+    await tx.update(reminders).set({ status: 'error', claimUntil: null, claimToken: null, updatedAt: now })
+      .where(and(expired, gte(reminders.attemptCount, env.REMINDER_MAX_ATTEMPTS)))
+    const [due] = await tx.select({ id: reminders.id }).from(reminders).where(and(
+      lt(reminders.attemptCount, env.REMINDER_MAX_ATTEMPTS),
+      or(and(eq(reminders.status, 'scheduled'), lte(reminders.nextFireAt, now)), expired),
+    )).orderBy(reminders.nextFireAt).limit(1).for('update', { skipLocked: true })
+    if (!due) return null
+    const [row] = await tx.update(reminders).set({
+      status: 'firing', claimToken: randomUUID(), claimUntil: new Date(now.getTime() + env.REMINDER_CLAIM_LEASE_MS),
+      attemptCount: sql`${reminders.attemptCount} + 1`, updatedAt: now,
+    }).where(eq(reminders.id, due.id)).returning()
+    return row!
   })
 }
 
+export async function runReminderTick(options: { signal?: AbortSignal } = {}): Promise<number> {
+  let count = 0
+  for (; count < env.REMINDER_BATCH; count++) {
+    if (options.signal?.aborted) break
+    const r = await claimDue()
+    if (!r) break
+    const renewal = setInterval(() => {
+      db.update(reminders).set({ claimUntil: new Date(Date.now() + env.REMINDER_CLAIM_LEASE_MS), updatedAt: new Date() })
+        .where(ownedClaim(r)).catch((error) => console.error('[reminders] claim renewal failed', r.id, error))
+    }, Math.max(250, Math.floor(env.REMINDER_CLAIM_LEASE_MS / 3)))
+    renewal.unref()
+    try { await fireReminder(r) }
+    catch (error) {
+      console.error('[reminders] fire failed', r.id, error)
+      await finishDelivery(r, { status: 'failed', responseCode: null, error: 'reminder processing failed', message: r.pendingMessage ?? r.message ?? r.title, transport: null }).catch(() => {})
+    } finally { clearInterval(renewal) }
+  }
+  return count
+}
+
+function occurrenceId(r: ReminderRow): string { return `${r.id}:${r.scheduledFor.toISOString()}` }
+type Delivery = { status: 'ok' | 'failed' | 'skipped'; responseCode: number | null; error: string | null; message: string; transport: 'webhook' | 'telegram' | null }
+
+async function privateTelegramDestination(r: { orgId: string; agentId: string; endUserId?: string | null }) {
+  if (!r.endUserId) return null
+  // Resolve canonical identities after merges. Never use the last group chat or
+  // infer a Telegram ID from an unverified canonical user ID.
+  const rows = await db.select({ credential: agentChannels.credential, encrypted: agentChannels.credentialEncrypted, chatId: channelSessions.externalChatId })
+    .from(agentChannels)
+    .innerJoin(channelSessions, eq(channelSessions.channelId, agentChannels.id))
+    .innerJoin(endUserIdentities, and(eq(endUserIdentities.orgId, agentChannels.orgId),
+      eq(endUserIdentities.externalUserId, channelSessions.externalUserId), eq(endUserIdentities.provider, 'telegram'), eq(endUserIdentities.namespace, 'default')))
+    .where(and(eq(agentChannels.orgId, r.orgId), eq(agentChannels.agentId, r.agentId), eq(agentChannels.provider, 'telegram'), eq(agentChannels.status, 'active'),
+      eq(endUserIdentities.endUserId, r.endUserId), eq(channelSessions.externalChatId, channelSessions.externalUserId)))
+    .orderBy(desc(channelSessions.updatedAt)).limit(1)
+  const row = rows[0]
+  return row && /^[1-9]\d*$/.test(row.chatId) ? row : null
+}
+
 async function fireReminder(r: ReminderRow): Promise<void> {
-  const message = await composeMessage(r)
-
-  const [org] = await db
-    .select({
-      url: organizations.webhookUrl,
-      secret: organizations.webhookSecret,
-      enc: organizations.webhookSecretEncrypted,
-    })
-    .from(organizations)
-    .where(eq(organizations.id, r.orgId))
-
-  if (!org?.url || !org.secret) {
-    // Nothing to deliver to — surface it as an error so the operator fixes the
-    // webhook rather than reminders silently vanishing.
-    await recordDelivery(r.id, 'skipped', null, 'no webhook configured for org', message)
-    await db.update(reminders).set({ status: 'error', updatedAt: new Date() }).where(eq(reminders.id, r.id))
+  const message = r.pendingMessage ?? await composeMessage(r)
+  const [org] = await db.select({ url: organizations.webhookUrl, secret: organizations.webhookSecret, enc: organizations.webhookSecretEncrypted })
+    .from(organizations).where(eq(organizations.id, r.orgId)).limit(1)
+  const telegram = org?.url ? null : await privateTelegramDestination(r)
+  // Persist composed text once; repeat attempts carry the same occurrence/body.
+  // Check ownership immediately before delivery to respect cancellation/reclaims.
+  const owned = await db.update(reminders).set({ pendingMessage: message }).where(ownedClaim(r)).returning({ id: reminders.id })
+  if (!owned.length) return
+  if ((!org?.url || !org.secret) && !telegram) {
+    await finishDelivery(r, { status: 'skipped', responseCode: null, error: org?.url ? 'webhook secret is missing' : 'no webhook or connected private Telegram chat for this user', message, transport: null })
     return
   }
-
-  const secret = decryptSecret(org.secret, org.enc)
-  const payload = {
-    type: 'reminder',
-    reminderId: r.id,
-    agentId: r.agentId,
-    endUserId: r.endUserId,
-    title: r.title,
-    message,
-    dueAt: r.dueAt.toISOString(),
-    firedAt: new Date().toISOString(),
-    recurrence: r.recurrence,
-    source: r.source,
-    occurrence: r.fireCount + 1,
-  }
-
+  const transport = org?.url ? 'webhook' as const : 'telegram' as const
   try {
-    const res = await postSignedWebhook(org.url, secret, payload)
-    if (res.ok) {
-      await recordDelivery(r.id, 'ok', res.status, null, message)
-      await onFireSuccess(r)
+    if (transport === 'webhook') {
+      const result = await postSignedWebhook(org!.url!, decryptSecret(org!.secret!, org!.enc), {
+        type: 'reminder', reminderId: r.id, occurrenceId: occurrenceId(r), agentId: r.agentId, endUserId: r.endUserId,
+        title: r.title, message, dueAt: r.dueAt.toISOString(), scheduledFor: r.scheduledFor.toISOString(), timezone: r.timezone,
+        firedAt: new Date().toISOString(), recurrence: r.recurrence, source: r.source, occurrence: r.fireCount + 1,
+      })
+      await finishDelivery(r, { status: result.ok ? 'ok' : 'failed', responseCode: result.status, error: result.ok ? null : `webhook returned ${result.status}`, message, transport })
     } else {
-      await recordDelivery(r.id, 'failed', res.status, `webhook returned ${res.status}`, message)
-      await onFireFailure(r)
+      await sendTelegramMessage(decryptSecret(telegram!.credential, telegram!.encrypted), { chatId: telegram!.chatId, text: message })
+      await finishDelivery(r, { status: 'ok', responseCode: 200, error: null, message, transport })
     }
-  } catch (err) {
-    await recordDelivery(r.id, 'failed', null, err instanceof Error ? err.message : 'delivery error', message)
-    await onFireFailure(r)
+  } catch (error) {
+    await finishDelivery(r, { status: 'failed', responseCode: null, error: error instanceof Error ? error.message : 'delivery failed', message, transport })
   }
+}
+
+/** Audit and transition are atomic. A stale worker cannot overwrite a newer
+ * claim or resurrect a cancellation. External transports are at-least-once:
+ * webhook consumers should deduplicate the stable occurrenceId in the payload. */
+async function finishDelivery(r: ReminderRow, delivery: Delivery): Promise<void> {
+  const now = new Date()
+  await db.transaction(async (tx) => {
+    const [current] = await tx.select({ id: reminders.id }).from(reminders).where(ownedClaim(r)).limit(1).for('update')
+    if (!current) return
+    await tx.insert(reminderDeliveries).values({ reminderId: r.id, occurrenceId: occurrenceId(r), scheduledFor: r.scheduledFor, ...delivery })
+    const common = { claimUntil: null, claimToken: null, updatedAt: now }
+    if (delivery.status === 'ok') {
+      const next = r.recurrence ? nextReminderOccurrence(r.dueAt, r.recurrence as Recurrence, new Date(Math.max(now.getTime(), r.scheduledFor.getTime())), r.timezone) : null
+      await tx.update(reminders).set({ ...common, status: next ? 'scheduled' : 'completed', fireCount: r.fireCount + 1,
+        lastFiredAt: now, attemptCount: 0, pendingMessage: null, ...(next ? { nextFireAt: next, scheduledFor: next } : {}),
+      }).where(eq(reminders.id, r.id))
+    } else {
+      const retry = delivery.status === 'failed' && r.attemptCount < env.REMINDER_MAX_ATTEMPTS
+      await tx.update(reminders).set({ ...common, status: retry ? 'scheduled' : 'error',
+        ...(retry ? { nextFireAt: new Date(now.getTime() + Math.min(2 ** r.attemptCount, 240) * 60_000) } : {}),
+      }).where(eq(reminders.id, r.id))
+    }
+  })
 }
 
 async function composeMessage(r: ReminderRow): Promise<string> {
   if (r.message) return r.message
   if (!r.prompt) return r.title
-  // Agent-composed: run the agent's model to write the reminder. Best-effort — a
-  // compose failure falls back to the title so the reminder still fires.
   try {
-    const [agent] = await db.select().from(agents).where(eq(agents.id, r.agentId)).limit(1)
+    const [agent] = await db.select().from(agents).where(and(eq(agents.id, r.agentId), eq(agents.orgId, r.orgId))).limit(1)
     if (!agent) return r.title
     const llm = await resolveLlmConfig(r.orgId, { provider: agent.provider, model: agent.model })
-    const system =
-      (agent.systemPrompt?.trim() ? agent.systemPrompt.trim() + '\n\n' : '') +
+    const system = (agent.systemPrompt?.trim() ? agent.systemPrompt.trim() + '\n\n' : '') +
       'Write a short, friendly reminder message to send to the user. Output only the message text — no preamble.'
-    const res = await complete({ config: llm, system, messages: [{ role: 'user', content: r.prompt }], maxTokens: 300 })
-    await recordChatUsage(r.orgId, res.inputTokens, res.outputTokens).catch(() => {})
-    return res.text.trim() || r.title
-  } catch (err) {
-    console.error('[reminders] compose failed', r.id, err)
+    const result = await complete({ config: llm, system, messages: [{ role: 'user', content: r.prompt }], maxTokens: 300 })
+    await recordChatUsage(r.orgId, result.inputTokens, result.outputTokens).catch(() => {})
+    return result.text.trim().slice(0, 4000) || r.title
+  } catch (error) {
+    console.error('[reminders] compose failed', r.id, error)
     return r.title
   }
 }
 
-async function onFireSuccess(r: ReminderRow): Promise<void> {
-  const now = new Date()
-  if (r.recurrence) {
-    await db
-      .update(reminders)
-      .set({
-        status: 'scheduled',
-        fireCount: r.fireCount + 1,
-        lastFiredAt: now,
-        attemptCount: 0,
-        nextFireAt: advance(r.nextFireAt, r.recurrence as Recurrence, now),
-        updatedAt: now,
-      })
-      .where(eq(reminders.id, r.id))
-  } else {
-    await db
-      .update(reminders)
-      .set({ status: 'completed', fireCount: r.fireCount + 1, lastFiredAt: now, attemptCount: 0, updatedAt: now })
-      .where(eq(reminders.id, r.id))
-  }
-}
-
-async function onFireFailure(r: ReminderRow): Promise<void> {
-  const now = new Date()
-  const attempts = r.attemptCount + 1
-  if (attempts < env.REMINDER_MAX_ATTEMPTS) {
-    // Exponential backoff in minutes (2,4,8,…), retried by a later tick.
-    const backoffMs = Math.min(2 ** attempts, 240) * 60_000
-    await db
-      .update(reminders)
-      .set({ status: 'scheduled', attemptCount: attempts, nextFireAt: new Date(now.getTime() + backoffMs), updatedAt: now })
-      .where(eq(reminders.id, r.id))
-  } else {
-    await db.update(reminders).set({ status: 'error', attemptCount: attempts, updatedAt: now }).where(eq(reminders.id, r.id))
-  }
-}
-
-async function recordDelivery(
-  reminderId: string,
-  status: 'ok' | 'failed' | 'skipped',
-  responseCode: number | null,
-  error: string | null,
-  message: string,
-): Promise<void> {
-  await db.insert(reminderDeliveries).values({ reminderId, status, responseCode, error, message })
-}
-
-// ---------------------------------------------------------------------------
-// Interval loop (started at boot on scheduler-enabled nodes)
-// ---------------------------------------------------------------------------
-
 let timer: NodeJS.Timeout | undefined
-
+let currentTick: Promise<number> | undefined
+let schedulerAbort: AbortController | undefined
 export function startReminderScheduler(): void {
   if (!env.REMINDER_SCHEDULER_ENABLED || timer) return
+  schedulerAbort = new AbortController()
+  const signal = schedulerAbort.signal
   const tick = () => {
-    runReminderTick().catch((err) => console.error('[reminders] tick failed', err))
+    if (currentTick || signal.aborted) return
+    currentTick = runReminderTick({ signal })
+    currentTick.catch((error) => console.error('[reminders] tick failed', error)).finally(() => { currentTick = undefined })
   }
   timer = setInterval(tick, env.REMINDER_POLL_INTERVAL_MS)
-  timer.unref() // don't keep the process alive just for the poller
+  timer.unref()
+  tick()
   console.log(`[reminders] scheduler running (every ${env.REMINDER_POLL_INTERVAL_MS}ms)`)
 }
-
-export function stopReminderScheduler(): void {
+export async function stopReminderScheduler(): Promise<void> {
   if (timer) clearInterval(timer)
   timer = undefined
+  schedulerAbort?.abort()
+  // Finish the current delivery before closing the database; don't claim more.
+  await currentTick?.catch(() => {})
 }
 
-// ---------------------------------------------------------------------------
-// Auto-extraction from conversations
-// ---------------------------------------------------------------------------
+const REMINDER_EXTRACT_SYSTEM = `Extract concrete future commitments for reminder scheduling from the user's message.
+Return ONLY a JSON array. Each item: {"title": string, "dueAt": "YYYY-MM-DDTHH:mm:ss with timezone offset", "timezone": "IANA timezone", "recurrence": "daily"|"weekly"|"monthly"|"yearly"|null}.
+Use the provided current instant and timezone to resolve today, tomorrow, weekdays and relative durations such as "in 30 minutes". Preserve explicit hours, minutes and offsets. If a date has no time, omit it: the assistant must clarify the time before creating a reminder. Use the supplied timezone unless the user explicitly names another. Only include concrete future dates/commitments with an explicit time or relative duration. Do not invent a date or time for vague requests. If nothing concrete, return []. No prose.`
 
-const REMINDER_EXTRACT_SYSTEM = `You extract concrete FUTURE dated commitments a user states, for scheduling reminders.
-Return ONLY a JSON array. Each item: { "title": string, "dueDate": "YYYY-MM-DD", "recurrence": "daily"|"weekly"|"monthly"|"yearly"|null }.
-Rules: only explicit future dates (renewals, deadlines, appointments, follow-ups). Resolve relative dates against the provided "today". If nothing concrete, return []. No prose.`
-
-export type ExtractedReminder = { title: string; dueAt: Date; recurrence: Recurrence | null }
-
-/** Pure parse + guardrails for the extractor's output — no DB, easy to test. */
-export function parseReminderExtractions(raw: string, now: Date, horizonDays: number): ExtractedReminder[] {
-  const start = raw.indexOf('[')
-  const end = raw.lastIndexOf(']')
-  if (start === -1 || end === -1 || end < start) return []
-  let arr: unknown
-  try {
-    arr = JSON.parse(raw.slice(start, end + 1))
-  } catch {
-    return []
-  }
-  if (!Array.isArray(arr)) return []
-  const horizonMs = horizonDays * 86_400_000
-  const allowed = new Set(['daily', 'weekly', 'monthly', 'yearly'])
+export type ExtractedReminder = { title: string; dueAt: Date; timezone: string; recurrence: Recurrence | null }
+export function parseReminderExtractions(raw: string, now: Date, horizonDays: number, timezone = 'UTC', requireTime = false): ExtractedReminder[] {
+  const start = raw.indexOf('['), end = raw.lastIndexOf(']')
+  if (start === -1 || end < start) return []
+  let parsed: unknown
+  try { parsed = JSON.parse(raw.slice(start, end + 1)) } catch { return [] }
+  if (!Array.isArray(parsed)) return []
   const out: ExtractedReminder[] = []
-  for (const item of arr) {
+  for (const item of parsed) {
     if (!item || typeof item !== 'object') continue
-    const o = item as Record<string, unknown>
-    const title = typeof o.title === 'string' ? o.title.trim() : ''
-    if (!title || typeof o.dueDate !== 'string') continue
-    const due = new Date(o.dueDate)
-    if (Number.isNaN(due.getTime())) continue
-    // Future-only and within the horizon — reject past dates and absurd ones.
-    if (due.getTime() <= now.getTime()) continue
-    if (due.getTime() - now.getTime() > horizonMs) continue
-    const recurrence = typeof o.recurrence === 'string' && allowed.has(o.recurrence) ? (o.recurrence as Recurrence) : null
-    out.push({ title: title.slice(0, 200), dueAt: due, recurrence })
+    const value = item as Record<string, unknown>
+    const title = typeof value.title === 'string' ? value.title.trim() : ''
+    const zone = typeof value.timezone === 'string' ? value.timezone : timezone
+    const datetime = typeof value.dueAt === 'string' ? value.dueAt : typeof value.dueDate === 'string' ? value.dueDate : ''
+    if (requireTime && !datetime.includes('T')) continue
+    const dueAt = parseReminderDateTime(datetime, zone)
+    if (!title || !dueAt || dueAt.getTime() <= now.getTime() || dueAt.getTime() - now.getTime() > horizonDays * 86_400_000) continue
+    const recurrence = typeof value.recurrence === 'string' && ['daily', 'weekly', 'monthly', 'yearly'].includes(value.recurrence) ? value.recurrence as Recurrence : null
+    out.push({ title: title.slice(0, 200), dueAt, timezone: zone, recurrence })
   }
   return out
 }
 
-/**
- * Detect dated commitments in one turn and create reminders. Guardrailed:
- * future-only + horizon (in the parser), a per-user cap, and de-duplication
- * against existing reminders. Returns LLM usage so the caller can meter it.
- */
-export async function extractReminders(opts: {
-  orgId: string
-  agentId: string
-  endUserId: string
-  userMessage: string
-  llm: Parameters<typeof complete>[0]['config']
-  now?: Date
+function reminderFingerprint(value: { title: string; dueAt: Date; recurrence: string | null }): string {
+  return JSON.stringify([value.title.trim().toLowerCase().replace(/\s+/g, ' '), value.dueAt.toISOString(), value.recurrence])
+}
+
+export async function extractReminders(opts: ReminderScope & {
+  userMessage: string; llm: Parameters<typeof complete>[0]['config']; now?: Date; timezone?: string; sourceTurnId?: string
 }): Promise<Usage> {
-  const now = opts.now ?? new Date()
-  const res = await complete({
-    config: opts.llm,
-    system: REMINDER_EXTRACT_SYSTEM,
-    messages: [{ role: 'user', content: `today is ${now.toISOString().slice(0, 10)}\n\n${opts.userMessage}` }],
-    maxTokens: 300,
-  })
-  const usage: Usage = { inputTokens: res.inputTokens, outputTokens: res.outputTokens }
-
-  const candidates = parseReminderExtractions(res.text, now, env.REMINDER_MAX_HORIZON_DAYS)
-  if (candidates.length === 0) return usage
-
-  // Per-user cap: don't let extraction balloon a user's reminder list.
-  const existing = await db
-    .select({ title: reminders.title })
-    .from(reminders)
-    .where(and(eq(reminders.agentId, opts.agentId), eq(reminders.endUserId, opts.endUserId)))
-  if (existing.length >= env.REMINDER_MAX_PER_USER) return usage
-  const seen = new Set(existing.map((e) => e.title.toLowerCase()))
-
+  const now = opts.now ?? new Date(), timezone = opts.timezone ?? 'UTC'
+  const result = await complete({ config: opts.llm, system: REMINDER_EXTRACT_SYSTEM,
+    messages: [{ role: 'user', content: `Current instant: ${now.toISOString()}\nTimezone: ${timezone}\n\n${opts.userMessage}` }], maxTokens: 600 })
+  const usage = { inputTokens: result.inputTokens, outputTokens: result.outputTokens }
+  const candidates = parseReminderExtractions(result.text, now, env.REMINDER_MAX_HORIZON_DAYS, timezone, true)
+  if (!candidates.length) return usage
+  const existing = await db.select().from(reminders).where(and(userScope(opts), inArray(reminders.status, activeStatuses))).limit(env.REMINDER_MAX_PER_USER)
+  const seen = new Set(existing.map(reminderFingerprint))
   let budget = env.REMINDER_MAX_PER_USER - existing.length
-  for (const c of candidates) {
+  for (const candidate of candidates) {
     if (budget <= 0) break
-    if (seen.has(c.title.toLowerCase())) continue // dedupe by title
-    seen.add(c.title.toLowerCase())
-    budget--
-    await createReminder({
-      orgId: opts.orgId,
-      agentId: opts.agentId,
-      endUserId: opts.endUserId,
-      title: c.title,
-      message: `Reminder: ${c.title}`,
-      dueAt: c.dueAt,
-      recurrence: c.recurrence,
-      source: 'auto',
-    })
+    const fingerprint = reminderFingerprint(candidate)
+    if (seen.has(fingerprint)) continue
+    seen.add(fingerprint)
+    try {
+      await createReminder({ ...candidate, orgId: opts.orgId, agentId: opts.agentId, endUserId: opts.endUserId,
+        message: `Reminder: ${candidate.title}`, source: 'auto', sourceTurnId: opts.sourceTurnId,
+        idempotencyKey: opts.sourceTurnId ? `${opts.sourceTurnId}:${fingerprint}` : fingerprint,
+      })
+      budget--
+    } catch (error) { if (!(error instanceof ReminderInputError)) throw error }
   }
   return usage
 }

@@ -8,9 +8,17 @@ import { getAgentInOrg } from '../db/guards'
 import { resolveLlmConfig } from '../services/llm-config'
 import type { AppEnv } from '../types'
 import { pageParams } from '../lib/pagination'
+import { BASIC_TOOLS } from '../services/tools'
+import { env } from '../env'
 
 export const agentsRoute = new Hono<AppEnv>()
 agentsRoute.use('*', orgAuth)
+
+agentsRoute.get('/agents/:id/capabilities', async c => {
+  const agent = await getAgentInOrg(c.req.param('id'), c.get('orgId'))
+  if (!agent) return c.json({ error: 'agent not found' }, 404)
+  return c.json({ enabled: env.AGENT_TOOLS_ENABLED, tools: env.AGENT_TOOLS_ENABLED ? BASIC_TOOLS.map(({ name, description }) => ({ name, description })) : [] })
+})
 
 const createSchema = z.object({
   name: z.string().min(1).max(200),
