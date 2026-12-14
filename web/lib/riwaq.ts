@@ -133,7 +133,6 @@ export type ManagedOrganization = {
   id: string
   name: string
   createdAt: string
-  apiKeyPrefix: string | null
   llm: { provider: string | null; model: string | null }
 }
 
@@ -224,7 +223,7 @@ export type CreateReminderInput = {
 }
 
 export class RiwaqApiError extends Error {
-  constructor(message: string, readonly status: number) {
+  constructor(message: string, readonly status: number, readonly code?: string) {
     super(message)
   }
 }
@@ -239,14 +238,14 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   await checkSession()
   const { apiUrl, apiKey, adminToken } = requireDashboardConfig()
   const headers = new Headers(init.headers)
-  const selectedOrganizationId = adminToken ? await getSelectedOrganizationId() : null
-  if (adminToken && selectedOrganizationId) {
+  // A host must explicitly choose a workspace, even if a fallback key exists.
+  if (path !== '/ready' && adminToken) {
+    const selectedOrganizationId = await getSelectedOrganizationId()
+    if (!selectedOrganizationId) redirect('/organizations')
     headers.set('x-admin-token', adminToken)
     headers.set('x-riwaq-organization-id', selectedOrganizationId)
-  } else if (apiKey) {
+  } else if (path !== '/ready' && apiKey) {
     headers.set('authorization', `Bearer ${apiKey}`)
-  } else if (path !== '/ready') {
-    redirect('/organizations')
   }
   headers.set('accept', 'application/json')
   if (init.body && !(init.body instanceof FormData) && !headers.has('content-type')) headers.set('content-type', 'application/json')
@@ -257,10 +256,15 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
     cache: 'no-store',
     signal: init.signal ?? AbortSignal.timeout(10_000),
   })
-  const payload = (await response.json().catch(() => null)) as { error?: unknown } | null
+  const payload = (await response.json().catch(() => null)) as { error?: unknown; code?: unknown } | null
   if (!response.ok) {
+    // A page and the layout can discover a removed workspace in parallel.
+    // Keep ordinary missing resources (agents, documents, etc.) as 404s.
+    if (adminToken && response.status === 404 && path !== '/organizations/me' && payload?.error === 'organization not found') {
+      redirect('/organizations')
+    }
     const message = typeof payload?.error === 'string' ? payload.error : `Riwaq API returned ${response.status}`
-    throw new RiwaqApiError(message, response.status)
+    throw new RiwaqApiError(message, response.status, typeof payload?.code === 'string' ? payload.code : undefined)
   }
   return payload as T
 }
@@ -306,10 +310,10 @@ async function playgroundRequest<T>(path: string, init: RequestInit): Promise<T>
     cache: 'no-store',
     signal: init.signal ?? AbortSignal.timeout(90_000),
   })
-  const payload = (await response.json().catch(() => null)) as { error?: unknown } | null
+  const payload = (await response.json().catch(() => null)) as { error?: unknown; code?: unknown } | null
   if (!response.ok) {
     const message = typeof payload?.error === 'string' ? payload.error : `Riwaq API returned ${response.status}`
-    throw new RiwaqApiError(message, response.status)
+    throw new RiwaqApiError(message, response.status, typeof payload?.code === 'string' ? payload.code : undefined)
   }
   return payload as T
 }
@@ -322,13 +326,43 @@ async function adminRequest<T>(path: string, init: RequestInit = {}): Promise<T>
   headers.set('x-admin-token', adminToken)
   headers.set('accept', 'application/json')
   if (init.body && !headers.has('content-type')) headers.set('content-type', 'application/json')
-  const response = await fetch(new URL(path, `${apiUrl}/`), { ...init, headers, cache: 'no-store', signal: AbortSignal.timeout(10_000) })
+  const response = await fetch(new URL(path, `${apiUrl}/`), { ...init, headers, cache: 'no-store', signal: init.signal ?? AbortSignal.timeout(10_000) })
   const payload = (await response.json().catch(() => null)) as { error?: unknown } | null
   if (!response.ok) {
     const message = typeof payload?.error === 'string' ? payload.error : `Riwaq API returned ${response.status}`
     throw new RiwaqApiError(message, response.status)
   }
   return payload as T
+}
+
+export type SystemModel = {
+  provider: string
+  model: string
+  dimensions?: number
+}
+
+export type SystemModels = { llm: SystemModel; embeddings: SystemModel }
+
+export type ConnectionResult = SystemModel & {
+  durationMs: number
+  ok: boolean
+  error: string | null
+}
+
+export function getSystemModels() {
+  return adminRequest<SystemModels>('/admin/system/ai')
+}
+
+export function testSystemEmbeddings() {
+  return adminRequest<ConnectionResult>('/admin/system/test-embeddings', {
+    method: 'POST', signal: AbortSignal.timeout(35_000),
+  })
+}
+
+export function testSystemConnections() {
+  return adminRequest<{ llm: ConnectionResult; embeddings: ConnectionResult }>('/admin/system/test-ai', {
+    method: 'POST', signal: AbortSignal.timeout(35_000),
+  })
 }
 
 export async function getReady() {
@@ -343,18 +377,32 @@ export async function getReady() {
   throw new Error('Riwaq API is not ready')
 }
 
-export const getOrganization = cache(async () => {
-  return request<Organization>('/organizations/me')
+export const getActiveOrganization = cache(async () => {
+  await checkSession()
+  const { adminToken } = requireDashboardConfig()
+  if (adminToken && !await getSelectedOrganizationId()) return null
+  try {
+    return await request<Organization>('/organizations/me')
+  } catch (error) {
+    if (adminToken && error instanceof RiwaqApiError && error.status === 404) return null
+    throw error
+  }
 })
 
-export const getActiveOrganization = cache(async () => {
-  const { apiKey, adminToken } = requireDashboardConfig()
-  if (!apiKey && adminToken && !await getSelectedOrganizationId()) return null
-  return getOrganization()
-})
+export async function getOrganization() {
+  const organization = await getActiveOrganization()
+  if (!organization) redirect('/organizations')
+  return organization
+}
 
 export async function matchesWorkspace(expected: unknown) {
   return typeof expected === 'string' && !!expected && expected === (await getActiveOrganization())?.id
+}
+
+export type ActivityDay = { day: string; replies: number; tokens: number }
+
+export function getActivity() {
+  return request<ActivityDay[]>('/organizations/activity')
 }
 
 export function getUsage() {
@@ -610,17 +658,20 @@ export function createKnowledgeBase(name: string) {
   return request('/knowledge-bases', { method: 'POST', body: JSON.stringify({ name }) })
 }
 
-export function updateOrganizationLlm(input: Record<string, string>) {
+export function updateOrganizationLlm(input: Record<string, string | null>) {
   return request('/organizations/llm', { method: 'PUT', body: JSON.stringify(input) })
 }
 
-export function organizationManagementEnabled(): boolean {
-  return !!requireDashboardConfig().adminToken
+export type OrganizationDirectory = {
+  rows: ManagedOrganization[]
+  total: number
+  page: number
+  limit: number
 }
 
-export const getManagedOrganizations = cache(async () => {
-  return adminRequest<ManagedOrganization[]>('/admin/organizations')
-})
+export function getOrganizationDirectory(query: URLSearchParams) {
+  return adminRequest<OrganizationDirectory>(`/admin/organization-directory?${query}`)
+}
 
 export function createManagedOrganization(name: string) {
   return adminRequest<Pick<ManagedOrganization, 'id' | 'name' | 'createdAt'> & { apiKey: string }>('/organizations', { method: 'POST', body: JSON.stringify({ name }) })

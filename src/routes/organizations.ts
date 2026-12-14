@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { eq } from 'drizzle-orm'
+import { and, asc, desc, eq, isNull, or, sql } from 'drizzle-orm'
 import { db } from '../db/client'
 import { organizations } from '../db/schema'
 import { orgAuth } from '../middleware/auth'
@@ -77,6 +77,49 @@ organizationsRoute.get('/admin/organizations', adminAuth, async (c) => {
     apiKeyPrefix: org.apiKeyPrefix,
     llm: { provider: org.llmProvider, model: org.llmModel },
   })))
+})
+
+const directoryQuery = z.object({
+  page: z.coerce.number().int().min(1).max(20_000_000).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+  search: z.string().trim().max(200).default(''),
+  provider: z.enum(['all', 'default', 'anthropic', 'openai']).default('all'),
+  sort: z.enum(['name', 'createdAt']).default('createdAt'),
+  order: z.enum(['asc', 'desc']).default('desc'),
+  id: z.string().uuid().optional(),
+})
+
+// Keep the original array response for integrations using /admin/organizations.
+organizationsRoute.get('/admin/organization-directory', adminAuth, async c => {
+  const parsed = directoryQuery.safeParse(c.req.query())
+  if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400)
+  const { page, limit, search, provider, sort, order, id } = parsed.data
+  const where = and(
+    id ? eq(organizations.id, id) : undefined,
+    search ? or(
+      sql`strpos(lower(${organizations.name}), lower(${search})) > 0`,
+      sql`strpos(${organizations.id}::text, lower(${search})) > 0`,
+    ) : undefined,
+    provider === 'all' ? undefined : provider === 'default'
+      ? isNull(organizations.llmProvider) : eq(organizations.llmProvider, provider),
+  )
+  const direction = order === 'asc' ? asc : desc
+  const column = sort === 'name' ? sql`lower(${organizations.name})` : organizations.createdAt
+  const [total, rows] = await Promise.all([
+    db.$count(organizations, where),
+    db.select({
+      id: organizations.id, name: organizations.name, createdAt: organizations.createdAt,
+      llmProvider: organizations.llmProvider, llmModel: organizations.llmModel,
+    }).from(organizations).where(where)
+      .orderBy(direction(column), direction(organizations.id)).limit(limit).offset((page - 1) * limit),
+  ])
+  c.header('Cache-Control', 'no-store')
+  return c.json({
+    total, page, limit,
+    rows: rows.map(({ llmProvider, llmModel, ...org }) => ({
+      ...org, llm: { provider: llmProvider, model: llmModel },
+    })),
+  })
 })
 
 const renameSchema = z.object({ name: z.string().min(1).max(200) })

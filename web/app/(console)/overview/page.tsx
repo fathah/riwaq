@@ -1,4 +1,6 @@
-import { getOrganization, getUsage } from '../../../lib/riwaq'
+import { ActivityChart } from './activity-chart'
+import { Icon } from '../../../components/icons'
+import { getActivity, getUsage } from '../../../lib/riwaq'
 
 function formatNumber(value: number): string {
   return new Intl.NumberFormat('en', { notation: value >= 10_000 ? 'compact' : 'standard', maximumFractionDigits: 1 }).format(value)
@@ -10,25 +12,42 @@ function ratio(value: number, limit: number): number {
 }
 
 export default async function OverviewPage() {
-  const [organization, usage] = await Promise.all([
-    getOrganization(),
+  const [usage, activity] = await Promise.all([
     getUsage(),
+    getActivity().catch(() => null),
   ])
   const totalTokens = usage.usage.inputTokens + usage.usage.outputTokens
   const tokenRatio = ratio(totalTokens, usage.limits.totalTokens)
 
   return (
     <div className="page-content">
-      <header className="page-header"><div><span className="eyebrow">Live workspace</span><h2>Overview</h2><p>Usage, capacity, and activity across your Riwaq organization.</p></div></header>
+      <header className="page-header"><h2>Overview</h2></header>
       <section className="stat-grid">
-        <article className="stat-card stat-accent"><span>Agents</span><strong>{formatNumber(usage.usage.agents)}</strong><small>{usage.usage.agents ? 'Ready to serve users' : 'Create your first agent'}</small></article>
-        <article className="stat-card"><span>Chat requests</span><strong>{formatNumber(usage.usage.chatRequests)}</strong><small>{formatNumber(totalTokens)} total tokens</small></article>
-        <article className="stat-card"><span>Documents</span><strong>{formatNumber(usage.usage.documents)}</strong><small>{formatNumber(usage.usage.storedChars)} stored characters</small></article>
-        <article className="stat-card"><span>Knowledge bases</span><strong>{formatNumber(usage.usage.knowledgeBases)}</strong><small>{usage.usage.sharedKnowledgeBases} shared</small></article>
+        <article className="stat-card stat-accent">
+          <span>Agents <Icon name="bot" /></span>
+          <strong>{formatNumber(usage.usage.agents)}</strong>
+          <small>{usage.usage.agents ? 'Ready to serve users' : 'Create your first agent'}</small>
+        </article>
+        <article className="stat-card">
+          <span>Chat requests <Icon name="chat" /></span>
+          <strong>{formatNumber(usage.usage.chatRequests)}</strong>
+          <small>{formatNumber(totalTokens)} total tokens</small>
+        </article>
+        <article className="stat-card">
+          <span>Documents <Icon name="documents" /></span>
+          <strong>{formatNumber(usage.usage.documents)}</strong>
+          <small>{formatNumber(usage.usage.storedChars)} stored characters</small>
+        </article>
+        <article className="stat-card">
+          <span>Knowledge bases <Icon name="book" /></span>
+          <strong>{formatNumber(usage.usage.knowledgeBases)}</strong>
+          <small>{usage.usage.sharedKnowledgeBases} shared</small>
+        </article>
       </section>
+      {activity ? <ActivityChart days={activity} /> : <p className="workspace-note">Chat activity is unavailable.</p>}
       <section className="usage-card">
-        <div><span className="eyebrow">Organization quota</span><h3>Token usage</h3><p>Input and output tokens recorded across all agents in {organization.name}.</p></div>
-        <div className="usage-meter"><div><strong>{formatNumber(totalTokens)}</strong><span>of {formatNumber(usage.limits.totalTokens)}</span></div><div className="progress"><span style={{ width: `${tokenRatio}%` }} /></div><small>{tokenRatio.toFixed(1)}% used</small></div>
+        <div><h3>Token usage</h3><p>Across all agents</p></div>
+        <div className="usage-meter"><div><strong>{formatNumber(totalTokens)}</strong><span>of {formatNumber(usage.limits.totalTokens)}</span></div><div className="progress"><span style={{ width: `${tokenRatio}%` }} /></div><small>{tokenRatio > 0 && tokenRatio < 0.1 ? '<0.1' : tokenRatio.toFixed(1)}% used</small></div>
       </section>
     </div>
   )

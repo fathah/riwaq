@@ -1,3 +1,4 @@
+import { Icon } from './icons'
 import { loginAction } from '../app/actions'
 
 export function LoginScreen({ error, apiUrl }: { error?: string; apiUrl: string }) {
@@ -9,9 +10,7 @@ export function LoginScreen({ error, apiUrl }: { error?: string; apiUrl: string 
           <div><strong>Riwaq</strong><span>Console</span></div>
         </div>
         <div className="auth-copy">
-          <span className="eyebrow">Management access</span>
           <h1>Welcome back.</h1>
-          <p>Enter the dashboard token configured on this server. Your organization API key never reaches the browser.</p>
         </div>
         {error ? <div className="banner banner-error">{error}</div> : null}
         <form action={loginAction} className="stack-form">
@@ -19,7 +18,7 @@ export function LoginScreen({ error, apiUrl }: { error?: string; apiUrl: string 
             <span>Dashboard access token</span>
             <input name="token" type="password" autoComplete="current-password" required autoFocus placeholder="••••••••••••••••" />
           </label>
-          <button className="button button-primary" type="submit">Open console <span aria-hidden>→</span></button>
+          <button className="button button-primary" type="submit">Open console <Icon name="arrowRight" /></button>
         </form>
         <div className="auth-meta"><span className="status-dot" /> Connected to {apiUrl}</div>
       </section>

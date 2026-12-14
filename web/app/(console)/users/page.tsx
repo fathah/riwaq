@@ -1,3 +1,4 @@
+import { Icon } from '../../../components/icons'
 import { DirectorySearch, directoryPage, pageSize, type DirectoryProps } from '../../../components/directory'
 import { WorkspacePagination } from '../../../components/agent-workspace-navigation'
 import Link from 'next/link'
@@ -16,7 +17,7 @@ export default async function UsersPage({ searchParams }: DirectoryProps) {
   return (
     <div className="page-content">
       <header className="page-header">
-        <div><span className="eyebrow">Organization identity</span><h2>Users</h2><p>Connect customers from your database to Telegram, WhatsApp, commerce platforms, and durable agent memory.</p></div>
+        <h2>Users</h2>
         <ConnectUserModal />
       </header>
       <DirectorySearch path={path} search={search} label="Customer name or ID" />
@@ -25,7 +26,7 @@ export default async function UsersPage({ searchParams }: DirectoryProps) {
           <Link className="row-item row-link" href={`/users/${encodeURIComponent(user.id)}`} key={user.id}>
             <span className="row-icon">{(user.displayName || user.id).slice(0, 1).toUpperCase()}</span>
             <div className="row-copy"><strong>{user.displayName || user.id}</strong><span><code>{user.id}</code> · {user.identityCount} {user.identityCount === 1 ? 'identity' : 'identities'} · {user.memoryCount} {user.memoryCount === 1 ? 'memory' : 'memories'}</span></div>
-            <div className="row-meta"><span>Updated {date(user.updatedAt)}</span><span className="row-open">Open user →</span></div>
+            <div className="row-meta"><span>Updated {date(user.updatedAt)}</span><span className="row-open">Open user <Icon name="arrowRight" /></span></div>
           </Link>
         ))}
       </section>

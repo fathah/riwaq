@@ -186,7 +186,8 @@ single-business Playground obtains a short-lived customer token on the server.
 
 It currently provides:
 
-- route-based Overview, Agents, Users, Playground, Knowledge, Organizations, and Settings pages in one persistent sidebar;
+- a host directory at `/organizations` for creating and opening organizations, with deployment information at `/system/settings`;
+- a workspace sidebar with Overview, Agents, Users, Playground, Knowledge, and Settings for the selected organization;
 - a server-proxied Playground for chatting with any agent in the active organization, including citations, answer ratings, action results, and token usage;
 - per-agent learning review and reminder management, including failed publication/delivery retries;
 - API readiness, organization usage, token quota, and storage summaries;
@@ -195,6 +196,25 @@ It currently provides:
 - modal organization LLM provider, model, endpoint, and key configuration;
 - admin-token-protected organization listing, creation, rename, and workspace switching;
 - toast feedback after successful or failed management actions.
+
+With `RIWAQ_ADMIN_TOKEN`, the console opens the directory until you select an
+organization. The selection is stored in a signed, HTTP-only cookie. **All
+organizations** clears the selection. Locking the console clears both cookies.
+With only `RIWAQ_API_KEY`, the console opens that organization directly.
+
+The organization directory lists the newest organizations first, 20 per page.
+Search by name or ID, filter by model provider, or sort by name or creation date.
+The dashboard uses `GET /admin/organization-directory` for server-side pagination.
+The original `GET /admin/organizations` still returns the full array.
+
+**System settings** shows active models without contacting providers. Select
+**Test embeddings** to check only the embedding service or **Test connections**
+to check both services. The combined check requests a short chat reply and embeds sample text, verifying
+that the vector is usable and matches `EMBEDDING_DIM`. Each result shows the
+model, elapsed time and any error. These checks run only on demand, use no
+customer data and may incur provider charges. With `X-Admin-Token`, read model
+names via `GET /admin/system/ai` and run the checks via
+`POST /admin/system/test-embeddings` or `POST /admin/system/test-ai`.
 
 For local development outside Docker:
 
@@ -346,6 +366,7 @@ Pluggable, with an **offline fallback** so it runs with no API key:
 | Provider | Set `EMBEDDINGS_PROVIDER` | Needs | Default model (dim) |
 |---|---|---|---|
 | **local** (default fallback) | `local` | nothing — in-process, offline | `all-MiniLM-L6-v2` (384) |
+| **Cloudflare Workers AI** | `cloudflare` | `CLOUDFLARE_ACCOUNT_ID` + `CLOUDFLARE_API_TOKEN` | `@cf/qwen/qwen3-embedding-0.6b` (1024, reduced to the configured dimension) |
 | **voyage** | `voyage` | `EMBEDDINGS_API_KEY` | `voyage-3` (1024) |
 | **openai-compatible** | `openai` | `EMBEDDINGS_API_KEY` + `EMBEDDINGS_BASE_URL` | `text-embedding-3-small` |
 
@@ -359,6 +380,32 @@ LM Studio.
 > the local model). All providers must emit that dimension — OpenAI's `text-embedding-3-*`
 > can via its `dimensions` param; Voyage needs `EMBEDDING_DIM=1024`. Changing it later
 > means re-creating the vectors.
+
+### Cloudflare Qwen3 embeddings
+
+Obtain the account ID and Workers AI token from [Cloudflare](https://developers.cloudflare.com/workers-ai/get-started/rest-api/).
+Set `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` on the backend. The
+`cloudflare` provider uses [Qwen3 Embedding 0.6B](https://developers.cloudflare.com/workers-ai/models/qwen3-embedding-0.6b/)
+and its dedicated token. Riwaq builds the [OpenAI-compatible base URL](https://developers.cloudflare.com/workers-ai/configuration/open-ai-compatibility/)
+`https://api.cloudflare.com/client/v4/accounts/<ACCOUNT_ID>/ai/v1` automatically.
+Leave `OPENAI_BASE_URL` for chat. Cloudflare embeddings ignore
+`EMBEDDINGS_BASE_URL` and `EMBEDDINGS_API_KEY`.
+Riwaq takes the first `EMBEDDING_DIM` components of
+the model output and normalizes the result. Supported sizes are 32–1024.
+For a new database, set `EMBEDDINGS_PROVIDER=cloudflare` before starting.
+
+For an existing database, keep its current dimension. Equal vector sizes
+do not make two embedding models compatible. To switch the entire deployment
+once you have permission to send data to Cloudflare, follow these steps.
+
+1. Stop the API and all workers, drain queued work, and back up the database.
+2. Run `npm run migrate` and then `npm run embeddings:cloudflare -- --apply`.
+   This sends each organization's chunks, memory facts, questions and any unlinked topic labels in separate batches to Cloudflare.
+   It recomputes topic centroids and replaces the stored vectors in one transaction.
+   Provider failures roll back database changes. Provider usage still applies.
+3. After success, set `EMBEDDINGS_PROVIDER=cloudflare` and restart. Run
+   **Test connections** in System settings. To revert, restore the backup
+   and its matching configuration together.
 
 ## Output formats
 
@@ -708,7 +755,7 @@ endpoint, **or** a local offline model (transformers.js) — no key required.
 | `OPENAI_API_KEY`       | for `openai` agents    | Key for the OpenAI-compatible endpoint                                  |
 | `OPENAI_BASE_URL`      | no                     | OpenAI-compatible base URL (default `https://api.openai.com/v1`)        |
 | `LLM_DEFAULT_PROVIDER` | no                     | `anthropic` (default) or `openai` — used when an agent omits `provider` |
-| `EMBEDDINGS_PROVIDER`  | no                     | `voyage` \| `openai` \| `local`. Unset → voyage if key set, else local  |
+| `EMBEDDINGS_PROVIDER`  | no                     | `voyage` \| `openai` \| `cloudflare` \| `local`. Unset → voyage if key set, else local  |
 | `EMBEDDINGS_API_KEY`   | for voyage/openai      | embeddings key (not needed for `local`)                                 |
 | `EMBEDDINGS_BASE_URL`  | no                     | `/v1` server for the `openai` embeddings provider                       |
 | `EMBEDDING_DIM`        | no                     | vector dimension, locked at first migration (default 384)               |

@@ -14,8 +14,13 @@ export function ToastFeedback() {
   useEffect(() => {
     if (notice) toast.success(notice)
     if (error) toast.error(error)
-    if (notice || error) router.replace(pathname, { scroll: false })
-  }, [error, notice, pathname, router])
+    if (notice || error) {
+      const params = new URLSearchParams(searchParams)
+      params.delete('notice')
+      params.delete('error')
+      router.replace(params.size ? `${pathname}?${params}` : pathname, { scroll: false })
+    }
+  }, [error, notice, pathname, router, searchParams])
 
   return null
 }

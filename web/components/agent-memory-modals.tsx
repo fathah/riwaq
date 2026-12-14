@@ -83,12 +83,13 @@ export function DeleteAgentMemoryModal({ agentId, memory, returnPath }: { agentI
   )
 }
 
-export function ForgetAgentUserModal({ agentId, endUserId }: { agentId?: string; endUserId: string }) {
+export function ForgetAgentUserModal({ agentId, endUserId, returnPath }: { agentId?: string; endUserId: string; returnPath?: string }) {
   return (
     <Modal tone="secondary" trigger="Forget user" title="Forget user memories" description="Remove all long-term facts for this customer across every agent in this organization.">
       <form action={forgetAgentUserAction} className="modal-form">
         <WorkspaceField />
         <input name="agentId" type="hidden" value={agentId} />
+        {returnPath && <input name="returnPath" type="hidden" value={returnPath} />}
         <input name="endUserId" type="hidden" value={endUserId} />
         <div className="delete-summary"><strong>{endUserId}</strong><span>Chat history and customer documents remain.</span></div>
         <footer className="modal-actions"><span>This cannot be undone.</span><button className="button button-danger" type="submit">Forget user</button></footer>

@@ -7,7 +7,7 @@ import toast from 'react-hot-toast'
 import { createReminderAction, getReminderDeliveriesAction, manageReminderAction } from '../app/agent-workspace-actions'
 import type { EndUser, Reminder, ReminderDelivery, ReminderRecurrence } from '../lib/riwaq'
 import { DirectoryPicker } from './directory-picker'
-import { Modal } from './modal'
+import { closeModal, Modal } from './modal'
 
 const statusLabels = { scheduled: 'Scheduled', firing: 'Delivering', completed: 'Completed', error: 'Needs attention', cancelled: 'Cancelled' }
 
@@ -22,7 +22,6 @@ function zonedDate(value: string, timezone: string) {
 export function CreateReminderModal({ agentId, users }: { agentId: string; users: EndUser[] }) {
   const workspaceId = useWorkspaceId()
   const router = useRouter()
-  const formRef = useRef<HTMLFormElement>(null)
   const requestIdentity = useRef<{ payload: string; key: string } | null>(null)
   const [timezone, setTimezone] = useState('')
   const [pending, setPending] = useState(false)
@@ -33,7 +32,8 @@ export function CreateReminderModal({ agentId, users }: { agentId: string; users
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (pending) return
-    const form = new FormData(event.currentTarget)
+    const formElement = event.currentTarget
+    const form = new FormData(formElement)
     const title = String(form.get('title') || '').trim()
     const endUserId = String(form.get('endUserId') || '')
     const input = {
@@ -56,9 +56,8 @@ export function CreateReminderModal({ agentId, users }: { agentId: string; users
       if (result.error) setError(result.error)
       else {
         toast.success(result.message || 'Reminder scheduled')
-        formRef.current?.reset()
         requestIdentity.current = null
-        formRef.current?.closest('dialog')?.close()
+        await closeModal(formElement.closest('dialog'))
         router.refresh()
       }
     } catch (err) { setError(err instanceof Error ? err.message : 'The reminder could not be scheduled. Try again.') }
@@ -67,7 +66,7 @@ export function CreateReminderModal({ agentId, users }: { agentId: string; users
 
   return (
     <Modal trigger="Schedule reminder" title="Schedule a reminder" description="Choose the exact local time and timezone. Repeating reminders follow that timezone.">
-      <form className="modal-form" onSubmit={submit} ref={formRef}>
+      <form className="modal-form" onSubmit={submit}>
         <fieldset className="workspace-fieldset" disabled={pending}>
           <label><span>Title</span><input autoFocus maxLength={200} name="title" placeholder="Review this week’s progress" required /></label>
           <label><span>Message <small>(optional)</small></span><textarea maxLength={4000} name="message" placeholder="The title is used if you leave this empty." rows={3} /></label>

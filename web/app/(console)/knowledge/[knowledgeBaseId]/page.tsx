@@ -24,16 +24,15 @@ export default async function KnowledgeBasePage({ params, searchParams }: Direct
 
   return (
     <div className="page-content">
-      <Link className="back-link" href="/knowledge">← Knowledge bases</Link>
+      <Link className="back-link" href="/knowledge"><Icon name="arrowLeft" /> Knowledge bases</Link>
       <header className="page-header">
-        <div>
-          <span className="eyebrow">{knowledgeBase.endUserId ? 'Private customer knowledge' : knowledgeBase.isDefault ? 'Agent knowledge' : 'Shared knowledge'}</span>
+        <div className="collection-title">
           <h2>{knowledgeBase.name}</h2>
-          <p>{knowledgeBase.endUserId
-            ? <>Only customer <code>{knowledgeBase.endUserId}</code> can use this collection in private conversations with any agent in this organization.</>
+          {knowledgeBase.endUserId
+            ? <span className="pill">Private · {knowledgeBase.endUserId}</span>
             : knowledgeBase.isDefault
-              ? <>Available to all users of <Link href={`/agents/${knowledgeBase.agentId}`}>this agent</Link>, including group chats.</>
-              : 'Available to every agent in this organization.'}</p>
+              ? <Link className="pill" href={`/agents/${knowledgeBase.agentId}`}>Agent only</Link>
+              : <span className="pill">All agents</span>}
         </div>
         <AddKnowledgeModal knowledgeBaseId={knowledgeBase.id} />
       </header>
@@ -42,7 +41,7 @@ export default async function KnowledgeBasePage({ params, searchParams }: Direct
           <Link className="row-item row-link" href={`/knowledge/${knowledgeBase.id}/documents/${document.id}`} key={document.id}>
             <span className="row-icon"><Icon name="book" /></span>
             <div className="row-copy"><strong>{document.name}</strong><span>{document.source === 'learned' ? 'Learned answer' : document.source === 'file' ? 'Uploaded file' : 'Pasted text'} · {date(document.createdAt)}</span></div>
-            <div className="row-meta"><span className={`document-status status-${document.status}`}>{document.status}</span><span className="row-open">View knowledge →</span></div>
+            <div className="row-meta"><span className={`document-status status-${document.status}`}>{document.status}</span><span className="row-open">View knowledge <Icon name="arrowRight" /></span></div>
           </Link>
         ))}
       </section>

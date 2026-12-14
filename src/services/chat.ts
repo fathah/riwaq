@@ -2,7 +2,8 @@ import { randomUUID, createHash } from 'node:crypto'
 import { and, desc, eq, sql } from 'drizzle-orm'
 import { db } from '../db/client'
 import { agents, conversations, messages, endUsers } from '../db/schema'
-import { embedOne } from '../lib/embeddings'
+import { embedOne, EmbeddingProviderError, EmbeddingDimensionError } from '../lib/embeddings'
+import { logError } from '../lib/log-error'
 import { complete, streamText, estimateTokens, type ChatMessage, type FinishReason, type LlmConfig, type StreamDone, type LLMStream, type ToolCall } from '../lib/llm'
 import { searchChunks } from './retrieve'
 import { recallMemories, getCustomerRevision } from './memory'
@@ -144,6 +145,12 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
   const personal = visibility === 'private'
   const privateInteractive = personal && input.execution !== 'scheduled'
   const queryKey = privateInteractive ? privateQueryKey(message) : undefined
+  // Fail before creating an empty conversation or paying for retrieval. The
+  // deployment key is never forwarded to another organization's endpoint.
+  const llm = await resolveLlmConfig(agent.orgId, { provider: agent.provider, model: agent.model })
+  if (llm.guardEgress && !llm.apiKey) {
+    throw new ChatError('The custom chat endpoint needs its own API key. In organization Settings, add a key or use the system endpoint.', 400)
+  }
   // Every entrypoint converges on an organization-owned user. Native/API users
   // keep the caller-supplied stable ID; channel adapters resolve their platform
   // identity before reaching this pipeline.
@@ -186,9 +193,6 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
     conversationId = conv!.id
   }
 
-  // Resolve the effective LLM config (agent → org → .env).
-  const llm = await resolveLlmConfig(agent.orgId, { provider: agent.provider, model: agent.model })
-
   const dbHistory = input.historyOverride ?? await loadHistory(conversationId, sourceId)
   const [routing, correction, routine] = await Promise.all([
     input.execution === 'scheduled'
@@ -201,7 +205,21 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
     || ('needsKnowledge' in routing && routing.needsKnowledge === true)
   const social = routing.route === 'conversation' && routing.source === 'fast'
   const needsMemory = personal && (needsKnowledge || routing.route === 'memory')
-  const queryEmbedding = needsKnowledge || needsMemory ? await embedOne(correction?.source === 'knowledge' ? message : routing.query, 'query') : undefined
+  let queryEmbedding: number[] | undefined
+  if (needsKnowledge || needsMemory) {
+    try {
+      queryEmbedding = await embedOne(correction?.source === 'knowledge' ? message : routing.query, 'query')
+    } catch (error) {
+      const status = error instanceof EmbeddingProviderError ? error.providerStatus : undefined
+      logError('chat.embedding_failed', error, { status, agentId: agent.id })
+      // Fail before storing the message. Never answer a knowledge question
+      // without its grounding or silently search in a different vector space.
+      if (status === 429) throw new ChatError('The embedding provider reached its rate limit or quota. Wait a moment or check the provider quota.', 503)
+      if (status === 401 || status === 403) throw new ChatError('The embedding provider denied access. Check the embedding credentials.', 503)
+      if (error instanceof EmbeddingDimensionError) throw new ChatError('The embedding size does not match the configured vector size.', 503)
+      throw new ChatError('The embedding service is unavailable. Knowledge and memory search could not run.', 503)
+    }
+  }
 
   // 3 + 4. Retrieve knowledge + recall memory (+ history if not overridden).
   const [retrieved, memoryFacts] = await Promise.all([

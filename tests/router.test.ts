@@ -2,10 +2,11 @@ import { beforeAll, afterAll, beforeEach, afterEach, describe, it, expect, vi } 
 import { eq } from 'drizzle-orm'
 const mock = vi.hoisted(() => ({ complete:vi.fn(),streamText:vi.fn(),embed:vi.fn(),search:vi.fn() }))
 vi.mock('../src/lib/llm',async original => ({...await original<typeof import('../src/lib/llm')>(),complete:mock.complete,streamText:mock.streamText}))
-vi.mock('../src/lib/embeddings',()=>({EMBEDDING_DIM:8,embedOne:mock.embed,embed:async(texts:string[])=>texts.map(()=>[1,0,0,0,0,0,0,0])}))
+vi.mock('../src/lib/embeddings',async original=>({...await original<typeof import('../src/lib/embeddings')>(),EMBEDDING_DIM:8,embedOne:mock.embed,embed:async(texts:string[])=>texts.map(()=>[1,0,0,0,0,0,0,0])}))
 vi.mock('../src/services/retrieve',async original=>({...await original<typeof import('../src/services/retrieve')>(),searchChunks:mock.search}))
 vi.mock('../src/services/api-tools',async original=>({...await original<typeof import('../src/services/api-tools')>(),apiToolDefinitions:async()=>[],executeApiTool:vi.fn()}))
 const {env}=await import('../src/env')
+const {EmbeddingProviderError}=await import('../src/lib/embeddings')
 const {routeTurn}=await import('../src/services/router')
 const {prepareChatTurn,runPrepared,streamPrepared}=await import('../src/services/chat')
 const {app}=await import('../src/index')
@@ -42,6 +43,29 @@ describe('intent and capability routing',()=>{
    mock.complete.mockResolvedValueOnce(response('Hello'))
    expect((await runPrepared(prepared)).routing).toMatchObject({route:'conversation',source:'fast'})
    expect(mock.complete.mock.calls[0]![0].tools).toEqual([])
+ })
+ it('answers a capability question without invoking the embedding provider',async()=>{
+   const prepared = await prepareChatTurn({agent, endUserId:'capability-check', message:'What can you help me with?'})
+   expect(mock.embed).not.toHaveBeenCalled()
+   expect(mock.complete).not.toHaveBeenCalled()
+   mock.complete.mockResolvedValueOnce(response('I can help with orders.'))
+   expect((await runPrepared(prepared)).answer).toBe('I can help with orders.')
+ })
+ it('returns a safe embedding outage before answering through either chat API', async()=>{
+   const message = 'What can you help me with regarding my refund policy?'
+   mock.complete.mockResolvedValue(response('{"route":"knowledge","query":"refund policy"}'))
+   mock.embed.mockRejectedValue(new EmbeddingProviderError('sensitive-provider-details',429))
+   const headers = {authorization:`Bearer ${key}`,'content-type':'application/json'}
+   const native = await app.request(`/agents/${agent.id}/chat`,{method:'POST',headers,body:JSON.stringify({message,endUserId:'test-embedding'})})
+   expect(native.status).toBe(503)
+   const body = await native.json()
+   expect(body).toMatchObject({code:'embedding_unavailable',error:expect.stringContaining('quota')})
+   expect(JSON.stringify(body)).not.toContain('sensitive-provider-details')
+   const compatible = await app.request('/v1/chat/completions',{method:'POST',headers,body:JSON.stringify({model:agent.id,user:'test-embedding',messages:[{role:'user',content:message}]})})
+   expect(compatible.status).toBe(503)
+   expect(await compatible.json()).toMatchObject({error:{type:'api_error',code:'embedding_unavailable'}})
+   expect(mock.search).not.toHaveBeenCalled()
+   expect(mock.complete).toHaveBeenCalledTimes(2)
  })
  it('rewrites a business query, retrieves only then, and meters classifier plus answer',async()=>{
    mock.complete.mockResolvedValueOnce(response('{"route":"knowledge","query":"annual leave policy"}',7,3)).mockResolvedValueOnce(response('The policy says...',10,4))

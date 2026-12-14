@@ -36,7 +36,11 @@ export async function POST(request: Request) {
   } catch (error) {
     if (error instanceof RiwaqApiError) {
       const status = error.status >= 400 && error.status < 600 ? error.status : 502
-      return NextResponse.json({ error: error.message }, { status })
+      if (error.code === 'embedding_unavailable') {
+        return NextResponse.json({ error: error.message, code: error.code }, { status })
+      }
+      const message = status === 500 ? 'Riwaq could not prepare a reply. Check the API logs for this request.' : error.message
+      return NextResponse.json({ error: message }, { status })
     }
     return NextResponse.json({ error: 'Riwaq could not complete the chat request' }, { status: 502 })
   }

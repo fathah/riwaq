@@ -109,6 +109,21 @@ export const openApiDocument = {
       },
     },
     schemas: {
+      SystemModel: {
+        type: 'object', required: ['provider', 'model'],
+        properties: {
+          provider: { type: 'string' }, model: { type: 'string' },
+          dimensions: { type: 'integer', description: 'Configured embedding size, included for embeddings only.' },
+        },
+      },
+      ConnectionResult: {
+        type: 'object', required: ['provider', 'model', 'ok', 'durationMs', 'error'],
+        properties: {
+          provider: { type: 'string' }, model: { type: 'string' }, ok: { type: 'boolean' },
+          durationMs: { type: 'integer', minimum: 0 }, error: { type: ['string', 'null'] },
+          dimensions: { type: 'integer', description: 'Expected embedding size, included for the embedding check only.' },
+        },
+      },
       Error: {
         type: 'object',
         required: ['error'],
@@ -444,8 +459,87 @@ export const openApiDocument = {
     '/organizations/me': {
       get: { tags: ['Organizations'], summary: 'Current org + LLM config (key masked)', security: [{ orgApiKey: [] }], responses: { '200': { description: 'Org' } } },
     },
+    '/organizations/activity': {
+      get: {
+        tags: ['Organizations'], summary: 'Daily completed replies and their chat tokens for the last 30 UTC days',
+        security: [{ orgApiKey: [] }],
+        responses: { '200': { description: 'Oldest first, including zero-activity days', content: { 'application/json': {
+          schema: { type: 'array', minItems: 30, maxItems: 30, items: {
+            type: 'object', required: ['day', 'replies', 'tokens'],
+            properties: { day: { type: 'string', format: 'date' }, replies: { type: 'integer' }, tokens: { type: 'integer' } },
+          } },
+        } } } },
+      },
+    },
     '/organizations/usage': {
       get: { tags: ['Organizations'], summary: 'Persistent usage + live storage counts and ceilings', security: [{ orgApiKey: [] }], responses: { '200': { description: 'Usage includes live counts of agents, knowledgeBases and sharedKnowledgeBases for this organization' } } },
+    },
+    '/admin/system/ai': {
+      get: {
+        tags: ['Admin'], summary: 'Read active system model names without contacting providers',
+        security: [{ adminToken: [] }],
+        responses: {
+          '200': {
+            description: 'System defaults without credentials or endpoint URLs',
+            content: { 'application/json': { schema: {
+              type: 'object', required: ['llm', 'embeddings'],
+              properties: { llm: { $ref: '#/components/schemas/SystemModel' }, embeddings: { $ref: '#/components/schemas/SystemModel' } },
+            } } },
+          },
+          '401': { description: 'Valid admin token required' },
+        },
+      },
+    },
+    '/admin/system/test-embeddings': {
+      post: {
+        tags: ['Admin'], summary: 'Test only the default embedding model using sample text',
+        security: [{ adminToken: [] }],
+        responses: {
+          '200': {
+            description: 'Check the ok field for success. Provider charges may apply.',
+            content: { 'application/json': { schema: { $ref: '#/components/schemas/ConnectionResult' } } },
+          },
+          '401': { description: 'Valid admin token required' },
+        },
+      },
+    },
+    '/admin/system/test-ai': {
+      post: {
+        tags: ['Admin'],
+        summary: 'Test the default language and embedding models using fixed sample inputs',
+        description: 'Runs both checks in parallel without an organization. Provider charges may apply. Inspect each result even on HTTP 200.',
+        security: [{ adminToken: [] }],
+        responses: {
+          '200': {
+            description: 'Independent results for the language model and embeddings',
+            content: { 'application/json': { schema: {
+              type: 'object', required: ['llm', 'embeddings'],
+              properties: { llm: { $ref: '#/components/schemas/ConnectionResult' }, embeddings: { $ref: '#/components/schemas/ConnectionResult' } },
+            } } },
+          },
+          '401': { description: 'Valid admin token required' },
+        },
+      },
+    },
+    '/admin/organization-directory': {
+      get: {
+        tags: ['Admin'], summary: 'Search organizations by name or ID, newest first by default',
+        security: [{ adminToken: [] }],
+        parameters: [
+          { name: 'page', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 20000000, default: 1 } },
+          { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100, default: 20 } },
+          { name: 'search', in: 'query', schema: { type: 'string', maxLength: 200 } },
+          { name: 'id', in: 'query', schema: { type: 'string', format: 'uuid' } },
+          { name: 'provider', in: 'query', schema: { type: 'string', enum: ['all', 'default', 'openai', 'anthropic'] } },
+          { name: 'sort', in: 'query', schema: { type: 'string', enum: ['createdAt', 'name'], default: 'createdAt' } },
+          { name: 'order', in: 'query', schema: { type: 'string', enum: ['desc', 'asc'], default: 'desc' } },
+        ],
+        responses: {
+          '200': { description: 'Rows with organization ID, name, creation time and model settings, plus page, limit and total matching rows.' },
+          '400': { description: 'Invalid directory query' },
+          '401': { description: 'Valid admin token required' },
+        },
+      },
     },
     '/admin/organizations': {
       get: {

@@ -169,6 +169,9 @@ openaiRoute.post('/v1/chat/completions', async (c) => {
     prepared = await prepareChatTurn(input)
   } catch (err) {
     if (err instanceof ChatError) {
+      if (err.status === 503) {
+        return c.json({ error: { message: err.message, type: 'api_error', code: 'embedding_unavailable' } }, 503)
+      }
       const e = oaiError(err.message, err.status as 400 | 403 | 404 | 409 | 429, 'invalid_request')
       return c.json(e.body, e._status)
     }

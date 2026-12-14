@@ -63,6 +63,7 @@ chatRoute.post('/agents/:id/chat', async (c) => {
   try {
     prepared = await prepareChatTurn(input)
   } catch (err) {
+    if (err instanceof ChatError && err.status === 503) return c.json({ error: err.message, code: 'embedding_unavailable' }, 503)
     if (err instanceof ChatError) return c.json({ error: err.message }, err.status as 400 | 403 | 404 | 409 | 429)
     if (err instanceof InvalidProviderApiKeyError) return c.json({ error: err.message }, 400)
     throw err
@@ -90,6 +91,6 @@ chatRoute.post('/agents/:id/chat', async (c) => {
   } catch (err) {
     if ((err as {status?:number}).status === 409) return c.json({error:'Idempotency key conflicts with an active or different request'},409)
     logError('chat.model_failed', err, { requestId: c.get('requestId'), resourceId: agent.id })
-    return c.json({ error: 'Model request failed. Check the active organization’s LLM and embedding settings.' }, 502)
+    return c.json({ error: 'The chat model did not respond. Check the organization’s model and API key in Settings.' }, 502)
   }
 })

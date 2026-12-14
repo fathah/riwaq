@@ -1,3 +1,4 @@
+import { Icon } from '../../../../../../components/icons'
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { DeleteKnowledgeDocumentModal } from '../../../../../../components/knowledge-modals'
@@ -17,12 +18,9 @@ export default async function KnowledgeDocumentPage({ params }: { params: Promis
   const chunks = [...detail.chunks].sort((a, b) => (a.metadata.index ?? 0) - (b.metadata.index ?? 0))
   return (
     <div className="page-content">
-      <Link className="back-link" href={`/knowledge/${knowledgeBase.id}`}>← {knowledgeBase.name}</Link>
+      <Link className="back-link" href={`/knowledge/${knowledgeBase.id}`}><Icon name="arrowLeft" /> {knowledgeBase.name}</Link>
       <header className="page-header document-page-header">
-        <div><span className="eyebrow">Knowledge document</span><h2>{detail.document.name}</h2><p>
-          {detail.document.status === 'ready' && <>{chunks.length}{detail.page.hasMore ? '+' : ''} searchable {chunks.length === 1 ? 'chunk' : 'chunks'} · </>}
-          {detail.document.source === 'learned' ? 'Learned answer' : detail.document.source === 'file' ? 'Uploaded file' : 'Pasted text'}
-        </p></div>
+        <h2>{detail.document.name}</h2>
         <DeleteKnowledgeDocumentModal document={detail.document} />
       </header>
 
@@ -36,7 +34,7 @@ export default async function KnowledgeDocumentPage({ params }: { params: Promis
         <section className="knowledge-state"><strong>No searchable text</strong><p>The document was processed but produced no text chunks.</p></section>
       ) : (
         <section className="knowledge-chunks">
-          <header><div><span className="eyebrow">Retrieval source</span><h3>Indexed knowledge</h3></div><span>{chunks.length}{detail.page.hasMore ? '+' : ''} chunks</span></header>
+          <header><div><h3>Indexed knowledge</h3></div><span>{chunks.length}{detail.page.hasMore ? '+' : ''} chunks</span></header>
           {chunks.map((chunk, index) => <article className="knowledge-chunk" key={chunk.id}><span>{String(index + 1).padStart(2, '0')}</span><p>{chunk.content}</p></article>)}
           {detail.page.hasMore ? <p className="knowledge-more">Showing the first 200 chunks.</p> : null}
         </section>

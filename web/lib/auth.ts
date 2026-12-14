@@ -1,7 +1,9 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { cookies } from 'next/headers'
+import { redirect } from 'next/navigation'
 import { getDashboardSetup, type DashboardConfig } from './config'
 
+export const sessionHours = 12
 const COOKIE_NAME = 'riwaq_dashboard_session'
 const ORGANIZATION_COOKIE_NAME = 'riwaq_dashboard_organization'
 
@@ -35,14 +37,31 @@ export async function createDashboardSession(submittedToken: string): Promise<bo
     sameSite: 'strict',
     secure: process.env.NODE_ENV === 'production',
     path: '/',
-    maxAge: 60 * 60 * 12,
+    maxAge: 60 * 60 * sessionHours,
   })
   return true
 }
 
 export async function clearDashboardSession(): Promise<void> {
   ;(await cookies()).delete(COOKIE_NAME)
+  await clearSelectedOrganization()
+}
+
+export async function clearSelectedOrganization(): Promise<void> {
   ;(await cookies()).delete(ORGANIZATION_COOKIE_NAME)
+}
+
+export async function dashboardHome() {
+  const setup = getDashboardSetup()
+  return setup.configured && setup.config.adminToken && !(await getSelectedOrganizationId())
+    ? '/organizations' : '/overview'
+}
+
+export async function requireSystemConsole() {
+  const setup = getDashboardSetup()
+  if (!setup.configured || !await isDashboardAuthenticated()) redirect('/')
+  if (!setup.config.adminToken) redirect('/overview')
+  return setup.config
 }
 
 export async function requireDashboardSession(): Promise<void> {
@@ -66,6 +85,6 @@ export async function setSelectedOrganizationId(organizationId: string): Promise
   ;(await cookies()).set(
     ORGANIZATION_COOKIE_NAME,
     `${organizationId}.${signature(setup.config, 'organization', organizationId)}`,
-    { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/', maxAge: 60 * 60 * 12 },
+    { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/', maxAge: 60 * 60 * sessionHours },
   )
 }

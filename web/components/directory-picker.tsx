@@ -1,5 +1,6 @@
 'use client'
 
+import { Icon } from './icons'
 import { useEffect, useState } from 'react'
 import { directoryOptions, type Choice } from '../app/directory-actions'
 import { useWorkspaceId } from './workspace'
@@ -8,13 +9,14 @@ type Props = {
   initial: Choice[]
   kind: 'users' | 'agents'
   label: string
+  compact?: boolean
   placeholder?: string
   required?: boolean
   disabled?: boolean
   onChange?: (choice: Choice) => void
 }
 
-export function DirectoryPicker({ initial, kind, label, placeholder, required, disabled, onChange }: Props) {
+export function DirectoryPicker({ initial, kind, label, compact, placeholder, required, disabled, onChange }: Props) {
   const workspace = useWorkspaceId()
   const [choice, setChoice] = useState(placeholder ? undefined : initial[0])
   const [search, setSearch] = useState('')
@@ -53,7 +55,7 @@ export function DirectoryPicker({ initial, kind, label, placeholder, required, d
         }}>
           {placeholder && <option value="">{placeholder}</option>}
           {options.map(row => (
-            <option key={row.id} value={row.id}>{row.label}{row.id === row.label ? '' : ' · ' + (kind === 'agents' ? row.id.slice(0, 8) : row.id)}</option>
+            <option key={row.id} value={row.id}>{row.label}{row.id === row.label || (compact && !options.some(other => other.id !== row.id && other.label === row.label)) ? '' : ' · ' + (kind === 'agents' ? row.id.slice(0, 8) : row.id)}</option>
           ))}
         </select>
       </label>
@@ -62,9 +64,9 @@ export function DirectoryPicker({ initial, kind, label, placeholder, required, d
           <input type="search" aria-label={`Search ${kind}`} placeholder="Find by name or ID" maxLength={200} disabled={disabled} value={search}
             onChange={event => { setSearch(event.target.value); setPage(1) }}
             onKeyDown={event => { if (event.key === 'Enter') event.preventDefault() }} />
-          <button type="button" aria-label="Previous choices" className="text-button" disabled={disabled || page === 1} onClick={() => setPage(page - 1)}>←</button>
+          <button type="button" aria-label="Previous choices" className="text-button" disabled={disabled || page === 1} onClick={() => setPage(page - 1)}><Icon name="arrowLeft" /></button>
           <small>{page}</small>
-          <button type="button" aria-label="More choices" className="text-button" disabled={disabled || !rows || rows.length <= 50} onClick={() => setPage(page + 1)}>→</button>
+          <button type="button" aria-label="More choices" className="text-button" disabled={disabled || !rows || rows.length <= 50} onClick={() => setPage(page + 1)}><Icon name="arrowRight" /></button>
         </div>
         <small role="status">{error ? 'Search failed. Refresh and retry.' : !rows ? 'Searching…' : !rows.length ? 'No matching choices. Your selection is unchanged.' : search ? 'Select a match from the list above.' : null}</small>
       </>}

@@ -1,5 +1,6 @@
 'use client'
 
+import { Modal, closeModal } from './modal'
 import { useWorkspaceId } from './workspace'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { useState, useTransition, type FormEvent } from 'react'
@@ -68,12 +69,16 @@ function RunHistory({ runs, page }: { runs: EvaluationRun[]; page: number }) {
   )
 }
 
-function SetForm({ agentId, onCreated, onCancel }: { agentId: string; onCreated: (id: string) => void; onCancel: () => void }) {
+function SetForm({ agentId, onCreated, saving, setSaving }: {
+  agentId: string
+  onCreated: (id: string) => void
+  saving: boolean
+  setSaving: (saving: boolean) => void
+}) {
   const workspaceId = useWorkspaceId()
   const [name, setName] = useState('')
   const [cases, setCases] = useState<EvaluationCase[]>([{ question: '', expectedAnswer: '' }])
   const [approved, setApproved] = useState(false)
-  const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
 
   function update(next: EvaluationCase[]) {
@@ -85,21 +90,24 @@ function SetForm({ agentId, onCreated, onCancel }: { agentId: string; onCreated:
   async function save(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
     if (saving || !approved) return
+    const dialog = event.currentTarget.closest('dialog')
     setSaving(true)
     setError('')
     try {
       const result = await createEvaluationSetAction(workspaceId, agentId, name, cases, approved)
       if ('error' in result) setError(result.error)
-      else onCreated(result.id)
+      else {
+        await closeModal(dialog)
+        onCreated(result.id)
+      }
     } catch { setError('Could not confirm the save. Refresh to check your sets.') }
     finally { setSaving(false) }
   }
 
   return (
-    <form className="stack-form" onSubmit={save}>
+    <form className="modal-form evaluation-form" onSubmit={save}>
       <fieldset className="workspace-fieldset" disabled={saving}>
         <label><span>Set name</span><input maxLength={120} required value={name} onChange={event => setName(event.target.value)} placeholder="Refund policy" /></label>
-        <p className="workspace-note">Save up to 10 questions. The examples stay fixed so each run tests the same answers. Keep personal data and secrets out of the set.</p>
         {cases.map((item, index) => (
           <fieldset key={index} className="workspace-fieldset">
             <legend>Example {index + 1}</legend>
@@ -113,10 +121,10 @@ function SetForm({ agentId, onCreated, onCancel }: { agentId: string; onCreated:
           </fieldset>
         ))}
         {cases.length < 10 && <button type="button" className="button button-secondary" onClick={() => update([...cases, { question: '', expectedAnswer: '' }])}>Add question</button>}
-        <label className="checkbox-label"><input type="checkbox" required checked={approved} onChange={event => setApproved(event.target.checked)} /><span>I’ve reviewed these examples and approve them for evaluation with this agent’s providers.</span></label>
+        <label className="checkbox-label"><input type="checkbox" required checked={approved} onChange={event => setApproved(event.target.checked)} /><span>I approve these examples for evaluation by the agent’s providers.</span></label>
         {error && <p className="inline-error" role="alert">{error}</p>}
-        <footer className="workspace-card-actions">
-          <button className="button button-secondary" type="button" onClick={onCancel}>Cancel</button>
+        <footer className="modal-actions">
+          <button className="button button-secondary" type="button" onClick={event => void closeModal(event.currentTarget.closest('dialog'))}>Cancel</button>
           <button className="button button-primary" type="submit" disabled={!approved || !name.trim() || cases.some(item => !item.question.trim() || !item.expectedAnswer.trim())}>{saving ? 'Saving…' : 'Save set'}</button>
         </footer>
       </fieldset>
@@ -129,8 +137,9 @@ export function Evaluations({ agentId, sets, selected, runs, setsPage, runsPage,
   const router = useRouter()
   const pathname = usePathname()
   const search = useSearchParams()
-  const [creating, setCreating] = useState(false)
-  const [confirmed, setConfirmed] = useState(false)
+  const [saving, setSaving] = useState(false)
+  const [approvedSet, setApprovedSet] = useState<string | null>(null)
+  const confirmed = approvedSet === selected?.id
   const [error, setError] = useState('')
   const [running, setRunning] = useState(false)
   const [navigating, transition] = useTransition()
@@ -142,7 +151,7 @@ export function Evaluations({ agentId, sets, selected, runs, setsPage, runsPage,
     else query.delete('setId')
     query.set('setsPage', String(setPage))
     query.set('runsPage', String(runPage))
-    setConfirmed(false)
+    setApprovedSet(null)
     setError('')
     transition(() => router.replace(`${pathname}?${query}#evaluations`, { scroll: false }))
   }
@@ -160,49 +169,51 @@ export function Evaluations({ agentId, sets, selected, runs, setsPage, runsPage,
         if (runsPage !== 1) show(selected.id, setsPage)
       }
     } catch { setError('Could not confirm this run. Refresh the history before retrying to avoid duplicate charges.') }
-    finally { setRunning(false); setConfirmed(false) }
+    finally { setRunning(false); setApprovedSet(null) }
   }
 
   return (
     <section aria-label="Answer evaluations" id="evaluations" className="evaluation-panel learning-review-card learning-review-content">
       <div className="section-action-header">
-        <div><h3>Answer evaluations</h3><p>Run the same questions before and after knowledge changes. Each run uses the current prompt and business knowledge, with personal memory and actions disabled.</p></div>
-        {!creating && <button type="button" className="button button-secondary" disabled={busy} onClick={() => { setCreating(true); setConfirmed(false); setError('') }}>New set</button>}
+        <h3>Answer evaluations</h3>
+        <Modal trigger="New set" tone="secondary" title="New evaluation set"
+          description="Add up to 10 questions. Omit personal data and secrets."
+          disabled={busy} dismissible={!saving} onOpen={() => { setApprovedSet(null); setError('') }}>
+          <SetForm agentId={agentId} saving={saving} setSaving={setSaving}
+            onCreated={id => { show(id, 1); toast.success('Evaluation set saved') }} />
+        </Modal>
       </div>
       {navigating && <p className="workspace-note" role="status">Loading evaluations…</p>}
-      {creating ? <SetForm agentId={agentId} onCancel={() => setCreating(false)}
-        onCreated={id => { setCreating(false); show(id, 1); toast.success('Evaluation set saved') }} /> : <>
-        {selected ? (
-          <label><span>Evaluation set</span>
-            <select disabled={busy} value={selected.id} onChange={event => show(event.target.value, setsPage)}>
-              {sets.map(set => <option key={set.id} value={set.id}>{set.name} · {date(set.createdAt)}</option>)}
-            </select>
+      {selected ? (
+        <label><span>Evaluation set</span>
+          <select disabled={busy} value={selected.id} onChange={event => show(event.target.value, setsPage)}>
+            {sets.map(set => <option key={set.id} value={set.id}>{set.name} · {date(set.createdAt)}</option>)}
+          </select>
+        </label>
+      ) : setsPage > 1 && <p className="workspace-note">No more sets.</p>}
+      {(setsPage > 1 || moreSets) && <div className="evaluation-paging">
+        {setsPage > 1 && <button className="text-button" disabled={busy} onClick={() => show(undefined, setsPage - 1)}>Newer sets</button>}
+        {moreSets && <button className="text-button" disabled={busy} onClick={() => show(undefined, setsPage + 1)}>Older sets</button>}
+      </div>}
+      {selected && <>
+        <details>
+          <summary>Questions and answers ({selected.cases.length})</summary>
+          {selected.cases.map((item, i) => <article key={i} className="evaluation-result"><strong>{item.question}</strong><p>{item.expectedAnswer}</p></article>)}
+        </details>
+        <div className="evaluation-controls">
+          <label className="checkbox-label">
+            <input checked={confirmed} type="checkbox" disabled={busy} onChange={event => setApprovedSet(event.target.checked ? selected.id : null)} />
+            <span>I authorize this run. It may incur provider charges for up to {selected.cases.length * 2} model calls and {selected.cases.length} embedding {selected.cases.length === 1 ? 'call' : 'calls'}.</span>
           </label>
-        ) : <p className="workspace-note">{setsPage === 1 ? 'Create a set with a question and its expected answer to start measuring quality.' : 'No more sets.'}</p>}
-        {(setsPage > 1 || moreSets) && <div className="evaluation-paging">
-          {setsPage > 1 && <button className="text-button" disabled={busy} onClick={() => show(undefined, setsPage - 1)}>Newer sets</button>}
-          {moreSets && <button className="text-button" disabled={busy} onClick={() => show(undefined, setsPage + 1)}>Older sets</button>}
+          <button className="button button-primary" disabled={busy || !confirmed} type="button" onClick={() => void run()}>{running ? 'Evaluating…' : 'Run evaluation'}</button>
+        </div>
+        {running && <p className="workspace-note" role="status">Checking answers…</p>}
+        {error && <p className="inline-error" role="alert">{error}</p>}
+        <RunHistory runs={runs} page={runsPage} />
+        {(runsPage > 1 || moreRuns) && <div className="evaluation-paging">
+          {runsPage > 1 && <button className="text-button" disabled={busy} onClick={() => show(selected.id, setsPage, runsPage - 1)}>Newer runs</button>}
+          {moreRuns && <button className="text-button" disabled={busy} onClick={() => show(selected.id, setsPage, runsPage + 1)}>Older runs</button>}
         </div>}
-        {selected && <>
-          <details>
-            <summary>Review questions and expected answers ({selected.cases.length})</summary>
-            {selected.cases.map((item, i) => <article key={i} className="evaluation-result"><strong>{item.question}</strong><p>{item.expectedAnswer}</p></article>)}
-          </details>
-          <div className="evaluation-controls">
-            <label className="checkbox-label">
-              <input checked={confirmed} type="checkbox" disabled={busy} onChange={event => setConfirmed(event.target.checked)} />
-              <span>I authorize this run. It may incur provider charges for up to {selected.cases.length * 2} model calls and {selected.cases.length} embedding {selected.cases.length === 1 ? 'call' : 'calls'}.</span>
-            </label>
-            <button className="button button-primary" disabled={busy || !confirmed} type="button" onClick={() => void run()}>{running ? 'Evaluating…' : 'Run evaluation'}</button>
-          </div>
-          {running && <p className="workspace-note" role="status">Checking answers against the saved examples. This may take a minute.</p>}
-          {error && <p className="inline-error" role="alert">{error}</p>}
-          <RunHistory runs={runs} page={runsPage} />
-          {(runsPage > 1 || moreRuns) && <div className="evaluation-paging">
-            {runsPage > 1 && <button className="text-button" disabled={busy} onClick={() => show(selected.id, setsPage, runsPage - 1)}>Newer runs</button>}
-            {moreRuns && <button className="text-button" disabled={busy} onClick={() => show(selected.id, setsPage, runsPage + 1)}>Older runs</button>}
-          </div>}
-        </>}
       </>}
     </section>
   )

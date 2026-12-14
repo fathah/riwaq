@@ -2,7 +2,7 @@ import { beforeAll, afterAll, describe, it, expect } from 'vitest'
 import { app } from '../src/index'
 import { migrate } from '../src/db/migrate'
 import { db, sql } from '../src/db/client'
-import { chunks, documents } from '../src/db/schema'
+import { chunks, documents, organizations } from '../src/db/schema'
 import { createAndIngest, IngestQueueUnavailable } from '../src/routes/documents'
 import { desc, eq } from 'drizzle-orm'
 
@@ -138,6 +138,36 @@ describe('knowledge document inspection', () => {
 })
 
 describe('admin organization management', () => {
+  it('protects the paged directory and rejects invalid parameters', async () => {
+    const path = '/admin/organization-directory'
+    expect((await api('GET', path, key)).status).toBe(401)
+    for (const query of ['limit=101', 'page=0', 'sort=secret', 'provider=unknown', 'order=bad', 'id=invalid']) {
+      expect((await api('GET', path + '?' + query, 'test-admin-token')).status).toBe(400)
+    }
+  })
+
+  it('filters before paging, defaults to 20 newest rows and omits credentials', async () => {
+    const prefix = 'Directory-' + orgId
+    await db.insert(organizations).values(Array.from({ length: 21 }, (_, i) => ({
+      name: prefix + '-' + String(i).padStart(2, '0'), apiKeyHash: prefix + i, apiKeyPrefix: 'hidden',
+      createdAt: new Date(Date.UTC(2025, 0, i + 1)), llmProvider: i === 2 ? 'openai' : null,
+    })))
+    const list = async (query: string) => (await api('GET', '/admin/organization-directory?' + query, 'test-admin-token')).json
+    const search = 'search=' + prefix.toLowerCase()
+    const first = await list(search)
+    expect(first).toMatchObject({ page: 1, limit: 20, total: 21 })
+    expect(first.rows).toHaveLength(20)
+    expect(first.rows[0].name).toBe(prefix + '-20')
+    expect(JSON.stringify(first)).not.toMatch(/apiKey|hidden/i)
+    expect((await list(search + '&page=2')).rows.map((org: { name: string }) => org.name)).toEqual([prefix + '-00'])
+    expect((await list(search + '&sort=name&order=asc&limit=1')).rows[0].name).toBe(prefix + '-00')
+    expect((await list(search + '&provider=openai')).rows).toMatchObject([{ name: prefix + '-02' }])
+    expect((await list(search + '&provider=default')).total).toBe(20)
+    expect((await list('id=' + orgId)).rows).toMatchObject([{ id: orgId }])
+    expect((await list('search=' + first.rows[0].id)).rows).toEqual([first.rows[0]])
+    expect((await list(search + '%25')).total).toBe(0)
+  })
+
   it('requires the configured admin token', async () => {
     expect((await api('GET', '/admin/organizations')).status).toBe(401)
   })

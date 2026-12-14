@@ -24,6 +24,11 @@ export async function routeTurn(input: { message: string; history: ChatMessage[]
   const make = (route: RouteName, source: RoutePlan['source'], reason: string, query = value, usage = zero()): RoutePlan => ({ route, source, reason, query, usage })
   if (!env.AGENT_ROUTING_ENABLED || !input.toolsEnabled) return make('knowledge', 'disabled', 'eager retrieval')
   if (/^(?:hi|hello|hey|good (?:morning|afternoon|evening)|thanks|thank you|bye|goodbye)[!.\s]*$/i.test(value)) return make('conversation', 'fast', 'social turn')
+  // General capability questions can be answered from the agent instructions.
+  // Keep questions that name a product, policy or customer on the normal path.
+  if (/^(?:what can you (?:do|help me with)|how can you help me|what are your capabilities)[?!.\s]*$/i.test(value)) {
+    return make('conversation', 'fast', 'agent capabilities')
+  }
   if (/^(?:yes[, ]*)?(?:confirm|confirmed|approve|approved|go ahead)[.!\s]*$/i.test(value)) return make('action','fast','pending action confirmation')
   // Some providers acknowledge a request to remember a fact without emitting
   // a tool call. Let the usual scoped extractor handle it if no write ran.

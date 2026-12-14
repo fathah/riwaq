@@ -3,6 +3,7 @@
 import Link from 'next/link'
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react'
 import toast from 'react-hot-toast'
+import { Icon } from './icons'
 import { DirectoryPicker } from './directory-picker'
 import { useWorkspaceId } from './workspace'
 import type { Choice } from '../app/directory-actions'
@@ -19,14 +20,15 @@ type ChatMessage = {
   finishReason?: string
   storedMessageId?: string
   actions?: ChatResult['actions']
-  error?: boolean
 }
 
 const starters = [
-  'What can you help me with?',
-  'Summarize your knowledge in three points.',
-  'List my upcoming reminders.',
-]
+  { icon: 'playground', label: 'What can you do?', text: 'What can you help me with?' },
+  { icon: 'book', label: 'Summarize in 3 points', text: 'Summarize your knowledge in 3 points.' },
+  { icon: 'clock', label: 'Upcoming reminders', text: 'List my upcoming reminders.' },
+  { icon: 'memory', label: 'What do you remember?', text: 'What do you remember about me?' },
+  { icon: 'start', label: 'How do I get started?', text: 'How do I get started?' },
+] as const
 
 function messageId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`
@@ -76,7 +78,7 @@ function MessageFeedback({ agentId, storedMessageId }: { agentId: string; stored
         <button aria-pressed={rating === 'up'} disabled={pending} onClick={() => void save('up')} type="button">{rating === 'up' ? '✓ ' : ''}Helpful</button>
         <button aria-pressed={rating === 'down'} disabled={pending} onClick={() => void save('down')} type="button" title="A factual answer may be checked against current knowledge using the configured provider.">{rating === 'down' ? '✓ ' : ''}Needs improvement</button>
         {pending && <small role="status">Saving…</small>}
-        {rating === 'up' && !pending && <Link href={`/agents/${agentId}/learning`}>Review learning →</Link>}
+        {rating === 'up' && !pending && <Link href={`/agents/${agentId}/learning`}>Review learning <Icon name="arrowRight" /></Link>}
       </div>
       {rating === 'down' && correction !== undefined && (
         <section className="private-correction" aria-label="Private correction">
@@ -114,7 +116,7 @@ function MessageFeedback({ agentId, storedMessageId }: { agentId: string; stored
   )
 }
 
-export function Playground({ agents }: { agents: Choice[] }) {
+export function Playground({ agents, organizationModel }: { agents: Choice[]; organizationModel: string | null }) {
   const workspaceId = useWorkspaceId()
   const [activeAgent, setActiveAgent] = useState(agents[0])
   const agentId = activeAgent?.id
@@ -123,24 +125,44 @@ export function Playground({ agents }: { agents: Choice[] }) {
   const [input, setInput] = useState('')
   const [pending, setPending] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
+  const composer = useRef<HTMLTextAreaElement>(null)
+  const [focused, setFocused] = useState(false)
+  const [failure, setFailure] = useState<{ reason: string; text: string; retrieval: boolean }>()
 
+  useEffect(() => {
+    if (!focused) return
+    const escape = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setFocused(false)
+    }
+    window.addEventListener('keydown', escape)
+    return () => window.removeEventListener('keydown', escape)
+  }, [focused])
+
+  useEffect(() => {
+    const field = composer.current
+    if (!field) return
+    field.style.height = 'auto'
+    field.style.height = field.scrollHeight + 'px'
+  }, [input, focused])
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
-  }, [messages, pending])
+  }, [messages, pending, failure])
 
   function reset(next = activeAgent) {
     setActiveAgent(next)
     setConversationId(undefined)
     setMessages([])
+    setFailure(undefined)
     setInput('')
   }
 
-  async function sendMessage(message: string) {
+  async function sendMessage(message: string, retry = false) {
     const cleanMessage = message.trim()
     if (!cleanMessage || !agentId || pending) return
 
-    setMessages((current) => [...current, { id: messageId(), role: 'user', content: cleanMessage }])
+    setFailure(undefined)
+    if (!retry) setMessages((current) => [...current, { id: messageId(), role: 'user', content: cleanMessage }])
     setInput('')
     setPending(true)
 
@@ -150,8 +172,15 @@ export function Playground({ agents }: { agents: Choice[] }) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ workspaceId, agentId, message: cleanMessage, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...(conversationId ? { conversationId } : {}) }),
       })
-      const result = await response.json().catch(() => null) as (ChatResult & { error?: string }) | null
-      if (!response.ok || !result) throw new Error(result?.error || 'Chat request failed')
+      const result = await response.json().catch(() => null) as (ChatResult & { error?: string; code?: string }) | null
+      if (!response.ok || !result) {
+        setFailure({
+          text: cleanMessage,
+          reason: result?.error || 'The API did not return a reply. Check the connection.',
+          retrieval: result?.code === 'embedding_unavailable',
+        })
+        return
+      }
 
       setConversationId(result.conversationId)
       setMessages((current) => [...current, {
@@ -166,10 +195,8 @@ export function Playground({ agents }: { agents: Choice[] }) {
         storedMessageId: result.messageId,
         actions: result.actions,
       }])
-    } catch (error) {
-      const message = error instanceof Error ? error.message : 'Chat request failed'
-      setMessages((current) => [...current, { id: messageId(), role: 'assistant', content: message, error: true }])
-      toast.error(message)
+    } catch {
+      setFailure({ text: cleanMessage, reason: 'Connection interrupted. Check whether any requested action completed before resending.', retrieval: false })
     } finally {
       setPending(false)
     }
@@ -181,7 +208,7 @@ export function Playground({ agents }: { agents: Choice[] }) {
   }
 
   function handleKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
-    if (event.key === 'Enter' && !event.shiftKey) {
+    if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing) {
       event.preventDefault()
       event.currentTarget.form?.requestSubmit()
     }
@@ -190,7 +217,7 @@ export function Playground({ agents }: { agents: Choice[] }) {
   if (agents.length === 0) {
     return (
       <section className="playground-panel playground-empty">
-        <span className="playground-orb">✦</span>
+        <span className="agent-symbol"><Icon name="bot" /></span>
         <h3>Create an agent first</h3>
         <p>The Playground needs an agent to receive and answer messages.</p>
         <Link className="button button-primary" href="/agents">Go to agents</Link>
@@ -198,33 +225,44 @@ export function Playground({ agents }: { agents: Choice[] }) {
     )
   }
 
+  const model = messages.findLast(message => message.model)?.model || activeAgent?.model || organizationModel || 'Default model'
+
   return (
-    <section className="playground-panel">
+    <section className={`playground-panel${focused ? ' is-focused' : ''}`} aria-label="Chat playground">
       <header className="playground-toolbar">
-        <DirectoryPicker kind="agents" label="Chat with" disabled={pending} initial={agents} onChange={reset} />
-        <div className="playground-agent-meta">
-          <span className="status-dot" />
-          <span>{activeAgent?.model || 'Organization model'}</span>
+        <span className="agent-symbol"><Icon name="bot" /></span>
+        <div className="chat-agent">
+          <DirectoryPicker kind="agents" compact label="Chat with" disabled={pending} initial={agents} onChange={reset} />
+          <span title={model}>{model}</span>
         </div>
-        <button className="button button-secondary" disabled={pending || messages.length === 0} onClick={() => reset()} type="button">New conversation</button>
+        <button className="new-chat" disabled={pending} onClick={() => { reset(); composer.current?.focus() }} type="button">
+          <Icon name="plus" />New chat
+        </button>
+        <button type="button" className="chat-icon" aria-label={focused ? 'Exit focus mode' : 'Focus mode'}
+          title={focused ? 'Exit focus mode (Esc)' : 'Focus mode'} onClick={() => setFocused(!focused)}>
+          <Icon name={focused ? 'shrink' : 'expand'} />
+        </button>
       </header>
 
       <div aria-live="polite" className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 ? (
           <div className="chat-welcome">
-            <span className="playground-orb">{activeAgent?.label.slice(0, 1).toUpperCase()}</span>
-            <h3>Start a conversation with {activeAgent?.label}</h3>
-            <p>Messages use this agent’s prompt, model, memory, and connected knowledge.</p>
-            <p className="playground-learning-note">Ask it to find knowledge, remember a preference, or manage reminders. Helpful answers enter a review queue.</p>
-            <div className="starter-grid">
-              {starters.map((starter) => <button key={starter} onClick={() => void sendMessage(starter)} type="button">{starter}</button>)}
+            <img src="/riwaq-icon.svg" alt="" width="54" height="54" />
+            <h3>Ask {activeAgent?.label}</h3>
+            <div className="starter-chips">
+              {starters.map(({ icon, label, text }) => (
+                <button key={text} title={text} onClick={() => void sendMessage(text)} type="button">
+                  <Icon name={icon} />{label}
+                </button>
+              ))}
             </div>
           </div>
         ) : messages.map((message) => (
-          <article className={`message-row message-${message.role}`} key={message.id}>
-            <div className="message-avatar">{message.role === 'assistant' ? activeAgent?.label.slice(0, 1).toUpperCase() : 'You'}</div>
+          <article className={`message-row message-${message.role}`} key={message.id} aria-label={message.role === 'user' ? 'You' : activeAgent?.label}>
+            {message.role === 'assistant' && <span className="agent-symbol"><Icon name="bot" /></span>}
             <div className="message-content">
-              <div className={`message-bubble${message.error ? ' message-bubble-error' : ''}`}>{message.content}</div>
+              {message.role === 'assistant' && <strong>{activeAgent?.label}</strong>}
+              <div className="message-bubble">{message.content}</div>
               {!!message.citations?.length && (
                 <div className="citation-list">
                   {message.citations.map((citation) => (
@@ -234,14 +272,17 @@ export function Playground({ agents }: { agents: Choice[] }) {
                   ))}
                 </div>
               )}
-              {message.usage && <small className="message-meta">{message.model} · {message.usage.inputTokens} input + {message.usage.outputTokens} output tokens{message.usageEstimated ? ' (estimated)' : ''}</small>}
+              {message.usage && <small className="message-meta"><button type="button" className="chat-icon" aria-label="Copy answer" title="Copy answer" onClick={async () => {
+                try { await navigator.clipboard.writeText(message.content); toast.success('Answer copied') }
+                catch { toast.error('Copy failed. Select the answer to copy it manually.') }
+              }}><Icon name="copy" /></button>{message.model} · {message.usage.inputTokens} input + {message.usage.outputTokens} output tokens{message.usageEstimated ? ' (estimated)' : ''}</small>}
               {!!message.actions?.length && (
                 <ul aria-label="Agent actions" className="chat-action-list">
                   {message.actions.map((action, index) => <li className={action.status === 'error' ? 'chat-action-error' : ''} key={`${action.name}-${index}`}><span aria-hidden="true">{action.status === 'ok' ? '✓' : '!'}</span> {action.summary}</li>)}
                 </ul>
               )}
-              {message.role === 'assistant' && !message.error && message.finishReason && message.finishReason !== 'stop' && <small className="workspace-note">{message.finishReason === 'length' ? 'This answer reached its length limit. Ask the agent to continue.' : 'This answer did not complete. Try again to get a complete response.'}</small>}
-              {message.role === 'assistant' && !message.error && message.storedMessageId && message.finishReason === 'stop' && (
+              {message.role === 'assistant' && message.finishReason && message.finishReason !== 'stop' && <small className="workspace-note">{message.finishReason === 'length' ? 'This answer reached its length limit. Ask the agent to continue.' : 'This answer did not complete. Try again to get a complete response.'}</small>}
+              {message.role === 'assistant' && message.storedMessageId && message.finishReason === 'stop' && (
                 <MessageFeedback agentId={agentId} storedMessageId={message.storedMessageId} />
               )}
             </div>
@@ -249,15 +290,34 @@ export function Playground({ agents }: { agents: Choice[] }) {
         ))}
         {pending && (
           <article className="message-row message-assistant">
-            <div className="message-avatar">{activeAgent?.label.slice(0, 1).toUpperCase()}</div>
-            <div className="typing-indicator" aria-label="Agent is responding"><span /><span /><span /></div>
+            <span className="agent-symbol"><Icon name="bot" /></span>
+            <div className="typing-indicator" role="status" aria-label="Agent is responding"><span /><span /><span /></div>
           </article>
+        )}
+        {failure && (
+          <div className="chat-failure" role="alert">
+            <Icon name="alert" />
+            <div>
+              <strong>{failure.retrieval ? 'Search unavailable' : 'No reply received'}</strong>
+              <p>{failure.reason}</p>
+              {failure.retrieval && <button type="button" disabled={!!input} onClick={() => void sendMessage(failure.text, true)}><Icon name="retry" />Retry</button>}
+              <button type="button" disabled={!!input} onClick={() => {
+                setInput(failure.text)
+                setFailure(undefined)
+                setMessages(current => current.slice(0, -1))
+                composer.current?.focus()
+              }}>Edit message</button>
+            </div>
+          </div>
         )}
       </div>
 
       <form className="chat-composer" onSubmit={submit}>
-        <textarea aria-label="Message" disabled={pending} maxLength={20_000} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder={`Message ${activeAgent?.label}…`} rows={2} value={input} />
-        <button aria-label="Send message" className="send-button" disabled={pending || !input.trim()} type="submit">Send <span>↗</span></button>
+        <div>
+          <textarea ref={composer} aria-label="Message" readOnly={pending} maxLength={20_000} onChange={event => setInput(event.target.value)}
+            onKeyDown={handleKeyDown} placeholder={`Message ${activeAgent?.label}…`} rows={1} value={input} />
+          <button aria-label="Send message" title="Send message" className="send-button" disabled={pending || !input.trim()} type="submit"><Icon name="send" /></button>
+        </div>
         <small>Enter to send · Shift + Enter for a new line</small>
       </form>
     </section>

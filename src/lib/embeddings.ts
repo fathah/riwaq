@@ -3,7 +3,7 @@ import { env } from '../env'
 // Embedding dimension — locked to the DB columns at migration time.
 export const EMBEDDING_DIM = env.EMBEDDING_DIM
 
-export type EmbeddingsProvider = 'voyage' | 'openai' | 'local'
+export type EmbeddingsProvider = NonNullable<typeof env.EMBEDDINGS_PROVIDER>
 type InputType = 'document' | 'query'
 
 // Auto-resolve: explicit provider wins; else use Voyage if a key is set; else the
@@ -13,14 +13,37 @@ function resolveProvider(): EmbeddingsProvider {
   return env.EMBEDDINGS_API_KEY ? 'voyage' : 'local'
 }
 
+export const CLOUDFLARE_MODEL = '@cf/qwen/qwen3-embedding-0.6b'
 const DEFAULT_MODEL: Record<EmbeddingsProvider, string> = {
+  cloudflare: CLOUDFLARE_MODEL,
   voyage: 'voyage-3',
   openai: 'text-embedding-3-small',
   local: 'Xenova/all-MiniLM-L6-v2', // 384-dim, ~23MB; the canonical transformers.js embedder
 }
 
 function modelFor(provider: EmbeddingsProvider): string {
+  if (provider === 'cloudflare') return DEFAULT_MODEL.cloudflare
   return env.EMBEDDINGS_MODEL || DEFAULT_MODEL[provider]
+}
+
+export function systemEmbeddingConfig() {
+  const provider = resolveProvider()
+  return { provider, model: modelFor(provider), dimensions: EMBEDDING_DIM }
+}
+
+export class EmbeddingDimensionError extends Error {}
+
+export class EmbeddingProviderError extends Error {
+  constructor(provider: string, readonly providerStatus: number) {
+    super(`${provider} embeddings error ${providerStatus}`)
+  }
+}
+
+async function checkEmbeddingResponse(provider: string, response: Response) {
+  if (response.ok) return
+  // Release the connection without retaining potentially sensitive provider text.
+  await response.body?.cancel().catch(() => {})
+  throw new EmbeddingProviderError(provider, response.status)
 }
 
 /**
@@ -33,6 +56,9 @@ export async function embed(texts: string[], inputType: InputType = 'document'):
 
   let vectors: number[][]
   switch (provider) {
+    case 'cloudflare':
+      vectors = await cloudflareEmbed(texts, inputType)
+      break
     case 'voyage':
       vectors = await voyageEmbed(texts, inputType)
       break
@@ -46,7 +72,7 @@ export async function embed(texts: string[], inputType: InputType = 'document'):
 
   const got = vectors[0]?.length ?? 0
   if (got !== EMBEDDING_DIM) {
-    throw new Error(
+    throw new EmbeddingDimensionError(
       `Embedding dim mismatch: ${provider}/${modelFor(provider)} returned ${got}, but EMBEDDING_DIM=${EMBEDDING_DIM}. ` +
         `Set EMBEDDING_DIM to ${got} (and re-migrate) or choose a model that outputs ${EMBEDDING_DIM} dims.`,
     )
@@ -64,6 +90,37 @@ export async function embedOne(text: string, inputType: InputType = 'query'): Pr
 // ingest or chat turn indefinitely.
 const FETCH_TIMEOUT_MS = 30_000
 
+// Cloudflare Workers AI returns the full Qwen3-0.6B vector. Its Matryoshka
+// representation supports shorter prefixes. Normalize after truncation, before
+// storing, so documents, queries and topic centroids share the same scale.
+export function cloudflareConfigIssue(): string | undefined {
+  if (!/^[a-f0-9]{32}$/i.test(env.CLOUDFLARE_ACCOUNT_ID)) return 'Set a valid CLOUDFLARE_ACCOUNT_ID on the API server.'
+  if (!env.CLOUDFLARE_API_TOKEN) return 'Set CLOUDFLARE_API_TOKEN on the API server.'
+  if (EMBEDDING_DIM < 32 || EMBEDDING_DIM > 1024) return 'Qwen3 requires EMBEDDING_DIM between 32 and 1024.'
+}
+
+export async function cloudflareEmbed(texts: string[], inputType: InputType): Promise<number[][]> {
+  const issue = cloudflareConfigIssue()
+  if (issue) throw new Error(issue)
+  const output: number[][] = []
+  for (let i = 0; i < texts.length; i += 16) {
+    const text = texts.slice(i, i + 16).map(value => inputType === 'query'
+      ? 'Instruct: Given a search query, retrieve relevant passages that answer the query.\nQuery:' + value
+      : value)
+    const vectors = await openaiEmbed(text, 'cloudflare')
+    for (const vector of vectors) {
+      if (!Array.isArray(vector) || (vector.length !== 1024 && vector.length !== EMBEDDING_DIM) || !vector.every(Number.isFinite)) {
+        throw new Error('Invalid Qwen3 embedding vector')
+      }
+      const prefix: number[] = vector.slice(0, EMBEDDING_DIM)
+      const norm = Math.hypot(...prefix)
+      if (!Number.isFinite(norm) || !norm) throw new Error('Unusable Qwen3 embedding vector')
+      output.push(prefix.map(n => n / norm))
+    }
+  }
+  return output
+}
+
 // ---- voyage (REST) ----
 const VOYAGE_URL = 'https://api.voyageai.com/v1/embeddings'
 const VOYAGE_BATCH = 128
@@ -79,7 +136,7 @@ async function voyageEmbed(texts: string[], inputType: InputType): Promise<numbe
       body: JSON.stringify({ model: modelFor('voyage'), input: slice, input_type: inputType }),
       signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     })
-    if (!res.ok) throw new Error(`Voyage embeddings error ${res.status}: ${await res.text()}`)
+    await checkEmbeddingResponse('Voyage', res)
     const json = (await res.json()) as { data: { embedding: number[] }[] }
     for (const d of json.data) out.push(d.embedding)
   }
@@ -87,19 +144,29 @@ async function voyageEmbed(texts: string[], inputType: InputType): Promise<numbe
 }
 
 // ---- openai-compatible (REST: OpenAI, Ollama, LM Studio, …) ----
-async function openaiEmbed(texts: string[]): Promise<number[][]> {
-  if (!env.EMBEDDINGS_API_KEY) throw new Error('EMBEDDINGS_API_KEY is not set — cannot use the openai provider.')
-  const res = await fetch(`${env.EMBEDDINGS_BASE_URL.replace(/\/$/, '')}/embeddings`, {
+async function openaiEmbed(texts: string[], provider: 'openai' | 'cloudflare' = 'openai'): Promise<number[][]> {
+  const cloudflare = provider === 'cloudflare'
+  const key = cloudflare ? env.CLOUDFLARE_API_TOKEN : env.EMBEDDINGS_API_KEY
+  if (!key) throw new Error('Missing embedding credentials')
+  const base = cloudflare
+    ? `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/v1`
+    : env.EMBEDDINGS_BASE_URL.replace(/\/$/, '')
+  const res = await fetch(`${base}/embeddings`, {
     method: 'POST',
-    headers: { Authorization: `Bearer ${env.EMBEDDINGS_API_KEY}`, 'Content-Type': 'application/json' },
-    // `dimensions` lets OpenAI text-embedding-3-* match EMBEDDING_DIM; servers that
-    // don't support it generally ignore it.
-    body: JSON.stringify({ model: modelFor('openai'), input: texts, dimensions: EMBEDDING_DIM }),
-    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+    headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: modelFor(provider), input: texts, dimensions: EMBEDDING_DIM }),
+    redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   })
-  if (!res.ok) throw new Error(`OpenAI embeddings error ${res.status}: ${await res.text()}`)
-  const json = (await res.json()) as { data: { embedding: number[]; index: number }[] }
-  return json.data.sort((a, b) => a.index - b.index).map((d) => d.embedding)
+  await checkEmbeddingResponse(cloudflare ? 'Cloudflare' : 'OpenAI', res)
+  const json = await res.json() as { success?: boolean; data: { embedding: number[]; index?: number }[] }
+  if (json.success === false || !Array.isArray(json.data) || json.data.length !== texts.length) {
+    throw new Error('Unexpected embedding response')
+  }
+  if (json.data.some(row => row.index !== undefined)) {
+    json.data.sort((a, b) => a.index! - b.index!)
+    if (json.data.some((row, i) => row.index !== i)) throw new Error('Invalid embedding order')
+  }
+  return json.data.map(row => row.embedding)
 }
 
 // ---- local (in-process, transformers.js — offline, no key) ----

@@ -24,8 +24,10 @@ const schema = z.object({
   // offline, no key). If unset: 'voyage' when EMBEDDINGS_API_KEY is set, else 'local'.
   EMBEDDINGS_PROVIDER: z.preprocess(
     value => value === '' ? undefined : value,
-    z.enum(['voyage', 'openai', 'local']).optional(),
+    z.enum(['voyage', 'openai', 'local', 'cloudflare']).optional(),
   ),
+  CLOUDFLARE_ACCOUNT_ID: z.string().trim().default(''),
+  CLOUDFLARE_API_TOKEN: z.string().trim().default(''),
   EMBEDDINGS_API_KEY: z.string().default(''),
   EMBEDDINGS_BASE_URL: z.string().url().default('https://api.openai.com/v1'), // for 'openai'
   EMBEDDINGS_MODEL: z.string().default(''), // empty → provider's default model

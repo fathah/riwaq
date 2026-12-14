@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { env } from './env'
+import { checkEmbeddingIndex } from './services/embedding-index'
 import { migrate } from './db/migrate'
 import { sql } from './db/client'
 import { recoverStuckIngestions } from './services/ingest'
@@ -11,6 +12,7 @@ import { startWorkers, closeQueues, queueMetrics } from './lib/queue'
 import { closeRedis, redisEnabled } from './lib/redis'
 import type { AppEnv } from './types'
 import { organizationsRoute } from './routes/organizations'
+import { systemRoute } from './routes/system'
 import { agentsRoute } from './routes/agents'
 import { knowledgeBasesRoute } from './routes/knowledge-bases'
 import { documentsRoute } from './routes/documents'
@@ -99,6 +101,7 @@ app.get('/metrics', async (c) => {
 // Each sub-app applies org-auth internally (except the public POST /organizations).
 // All are mounted at root and declare absolute paths.
 app.route('/', whatsappWebhookRoute)
+app.route('/', systemRoute)
 app.route('/', organizationsRoute)
 app.route('/', agentsRoute)
 app.route('/', knowledgeBasesRoute)
@@ -138,6 +141,7 @@ function errorMessage(err: unknown): string {
 
 async function main() {
   await migrate()
+  await checkEmbeddingIndex(sql)
   const encryptedSecrets = await encryptLegacyLlmSecrets() + await encryptLegacyChannelSecrets() + await encryptLegacyWebhookSecrets()
   if (encryptedSecrets > 0) {
     console.log(`[riwaq] encrypted ${encryptedSecrets} legacy credential(s)`)

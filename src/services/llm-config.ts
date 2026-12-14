@@ -54,8 +54,14 @@ async function loadOrgLlm(orgId: string): Promise<OrgLlmRow | undefined> {
  * `baseURL` and `model` "default from .env" exactly as configured.
  */
 export async function resolveLlmConfig(orgId: string, agent?: AgentOverride): Promise<LlmConfig> {
-  const org = await loadOrgLlm(orgId)
+  return resolveConfig(await loadOrgLlm(orgId), agent)
+}
 
+export function resolveSystemLlmConfig(): Promise<LlmConfig> {
+  return resolveConfig()
+}
+
+async function resolveConfig(org?: OrgLlmRow, agent?: AgentOverride): Promise<LlmConfig> {
   const envProvider = env.LLM_DEFAULT_PROVIDER as Provider
   const provider = (agent?.provider || org?.provider || envProvider) as Provider
 

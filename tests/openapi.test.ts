@@ -20,6 +20,7 @@ describe('OpenAPI contract', () => {
     expect(spec.paths['/agents']).toMatchObject({ get: expect.any(Object), post: expect.any(Object) })
     expect(spec.paths['/v1/chat/completions']).toBeDefined()
     expect(spec.paths['/admin/organizations']).toBeDefined()
+    expect(spec.paths['/admin/system/test-ai']).toMatchObject({ post: { security: [{ adminToken: [] }] } })
     expect(spec.paths['/admin/organizations/{id}']).toBeDefined()
     for (const path of ['/agents', '/users', '/knowledge-bases']) {
       expect(spec.paths[path]).toMatchObject({

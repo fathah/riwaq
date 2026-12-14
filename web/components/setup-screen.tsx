@@ -17,9 +17,7 @@ export function SetupScreen({ issues, apiUrl, connectionError = false }: SetupSc
 
       <section className="setup-hero">
         <div>
-          <span className="eyebrow">{connectionError ? 'Connection needs attention' : 'Configuration required'}</span>
           <h1>{connectionError ? 'The console cannot reach Riwaq.' : 'Connect your Riwaq organization.'}</h1>
-          <p>The console reads credentials only on the Next.js server. Set the variables below, then restart the web process.</p>
         </div>
         <div className="issue-list">
           {issues.map((issue) => <div className="issue" key={issue}><span>!</span>{issue}</div>)}

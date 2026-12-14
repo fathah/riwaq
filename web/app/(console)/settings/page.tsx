@@ -5,9 +5,9 @@ export default async function SettingsPage() {
   const organization = await getOrganization()
   return (
     <div className="page-content">
-      <header className="page-header"><div><span className="eyebrow">Organization</span><h2>Settings</h2><p>Control the default language model inherited by your agents.</p></div></header>
+      <header className="page-header"><h2>Settings</h2></header>
       <section className="settings-summary page-card">
-        <header><div><span className="eyebrow">Provider configuration</span><h3>Organization LLM</h3></div><span className="pill">{organization.llm.hasApiKey ? 'Key configured' : 'Deployment key'}</span></header>
+        <header><div><h3>Organization LLM</h3></div><span className="pill">{organization.llm.hasApiKey ? 'Key configured' : organization.llm.baseUrl ? 'No organization key' : 'Deployment key'}</span></header>
         <dl>
           <div><dt>Provider</dt><dd>{organization.llm.provider || 'Deployment default'}</dd></div>
           <div><dt>Model</dt><dd>{organization.llm.model || 'Provider default'}</dd></div>

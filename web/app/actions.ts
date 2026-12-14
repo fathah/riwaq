@@ -2,9 +2,9 @@
 
 import { revalidatePath } from 'next/cache'
 import { redirect } from 'next/navigation'
-import { createUserCollection } from '../lib/riwaq'
-import { clearDashboardSession, createDashboardSession, requireDashboardSession, setSelectedOrganizationId } from '../lib/auth'
-import { connectTelegram, connectUser, createAgent, createAgentMemory, createKnowledgeBase, createManagedOrganization, deleteAgentMemory, deleteKnowledgeDocument, disconnectAgentChannel, disconnectUserIdentity, deleteUserMemory, forgetUserMemories, matchesWorkspace, saveUserMemory, getManagedOrganizations, renameManagedOrganization, updateAgentInstructions, updateAgentMemory, updateOrganizationLlm, updateUser, uploadKnowledgeDocument } from '../lib/riwaq'
+import { createUserCollection, getOrganization } from '../lib/riwaq'
+import { clearDashboardSession, clearSelectedOrganization, createDashboardSession, dashboardHome, requireDashboardSession, requireSystemConsole, setSelectedOrganizationId } from '../lib/auth'
+import { connectTelegram, connectUser, createAgent, createAgentMemory, createKnowledgeBase, createManagedOrganization, deleteAgentMemory, deleteKnowledgeDocument, disconnectAgentChannel, disconnectUserIdentity, deleteUserMemory, forgetUserMemories, matchesWorkspace, saveUserMemory, getOrganizationDirectory, renameManagedOrganization, updateAgentInstructions, updateAgentMemory, updateOrganizationLlm, updateUser, uploadKnowledgeDocument } from '../lib/riwaq'
 
 function field(formData: FormData, name: string): string {
   return String(formData.get(name) ?? '').trim()
@@ -15,7 +15,7 @@ function messageOf(error: unknown): string {
 }
 
 function finish(path: string, kind: 'notice' | 'error', message: string): never {
-  redirect(`${path}?${kind}=${encodeURIComponent(message)}`)
+  redirect(`${path}${path.includes('?') ? '&' : '?'}${kind}=${encodeURIComponent(message)}`)
 }
 
 async function requireCurrentWorkspace(formData: FormData) {
@@ -28,7 +28,7 @@ async function requireCurrentWorkspace(formData: FormData) {
 export async function loginAction(formData: FormData): Promise<void> {
   const ok = await createDashboardSession(field(formData, 'token'))
   if (!ok) finish('/', 'error', 'Invalid dashboard access token')
-  redirect('/overview')
+  redirect(await dashboardHome())
 }
 
 export async function logoutAction(): Promise<void> {
@@ -78,7 +78,7 @@ export async function updateAgentInstructionsAction(formData: FormData): Promise
 }
 
 function revalidateAgentMemory(agentId: string) {
-  revalidatePath(`/agents/${encodeURIComponent(agentId)}`)
+  revalidatePath(`/agents/${encodeURIComponent(agentId)}/memory`)
 }
 
 function memoryReturnPath(formData: FormData, fallback: string): string {
@@ -92,8 +92,8 @@ export async function createAgentMemoryAction(formData: FormData): Promise<void>
   const fact = field(formData, 'fact')
   const scope = field(formData, 'scope')
   const endUserId = field(formData, 'endUserId')
-  const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
-  const path = memoryReturnPath(formData, fallback)
+  const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}/memory` : '/agents'
+  const path = memoryReturnPath(formData, agentId && scope === 'user' ? `${fallback}?scope=all` : fallback)
   if (!fact || !['user', 'agent'].includes(scope)) finish(path, 'error', 'Choose a memory scope and enter a fact')
   if (scope === 'user' ? !endUserId : !agentId) finish(path, 'error', 'Choose who should use this memory')
   try {
@@ -104,7 +104,6 @@ export async function createAgentMemoryAction(formData: FormData): Promise<void>
   }
   if (agentId) revalidateAgentMemory(agentId)
   if (endUserId) revalidatePath(`/users/${encodeURIComponent(endUserId)}`)
-  revalidatePath(path)
   finish(path, 'notice', 'Memory added')
 }
 
@@ -114,7 +113,7 @@ export async function updateAgentMemoryAction(formData: FormData): Promise<void>
   const memoryId = field(formData, 'memoryId')
   const endUserId = field(formData, 'endUserId')
   const fact = field(formData, 'fact')
-  const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
+  const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}/memory` : '/agents'
   const path = memoryReturnPath(formData, fallback)
   if ((!agentId && !endUserId) || !memoryId || !fact) finish(path, 'error', 'Memory scope, ID and fact are required')
   try {
@@ -125,7 +124,6 @@ export async function updateAgentMemoryAction(formData: FormData): Promise<void>
   }
   if (agentId) revalidateAgentMemory(agentId)
   if (endUserId) revalidatePath(`/users/${encodeURIComponent(endUserId)}`)
-  revalidatePath(path)
   finish(path, 'notice', 'Memory updated')
 }
 
@@ -134,7 +132,7 @@ export async function deleteAgentMemoryAction(formData: FormData): Promise<void>
   const agentId = field(formData, 'agentId')
   const memoryId = field(formData, 'memoryId')
   const endUserId = field(formData, 'endUserId')
-  const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
+  const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}/memory` : '/agents'
   const path = memoryReturnPath(formData, fallback)
   if ((!agentId && !endUserId) || !memoryId) finish(path, 'error', 'Memory scope and ID are required')
   try {
@@ -145,7 +143,6 @@ export async function deleteAgentMemoryAction(formData: FormData): Promise<void>
   }
   if (agentId) revalidateAgentMemory(agentId)
   if (endUserId) revalidatePath(`/users/${encodeURIComponent(endUserId)}`)
-  revalidatePath(path)
   finish(path, 'notice', 'Memory deleted')
 }
 
@@ -212,7 +209,7 @@ export async function forgetAgentUserAction(formData: FormData): Promise<void> {
   await requireCurrentWorkspace(formData)
   const agentId = field(formData, 'agentId')
   const endUserId = field(formData, 'endUserId')
-  const path = agentId ? `/agents/${encodeURIComponent(agentId)}` : `/users/${encodeURIComponent(endUserId)}`
+  const path = agentId ? memoryReturnPath(formData, `/agents/${encodeURIComponent(agentId)}/memory`) : `/users/${encodeURIComponent(endUserId)}`
   if (!endUserId) finish('/users', 'error', 'Customer identity is required')
   try {
     await forgetUserMemories(endUserId)
@@ -337,10 +334,15 @@ export async function deleteKnowledgeDocumentAction(formData: FormData): Promise
 
 export async function updateLlmAction(formData: FormData): Promise<void> {
   await requireCurrentWorkspace(formData)
-  const input: Record<string, string> = {}
+  const input: Record<string, string | null> = {}
   for (const name of ['provider', 'baseUrl', 'model', 'apiKey']) {
     const value = field(formData, name)
     if (value) input[name] = value
+  }
+  const { llm } = await getOrganization()
+  if (formData.has('baseUrl') && !input.baseUrl && llm.baseUrl) {
+    if (llm.hasApiKey || input.apiKey) finish('/settings', 'error', 'Keep the endpoint for this key or remove both overrides through the API.')
+    input.baseUrl = null
   }
   if (Object.keys(input).length === 0) finish('/settings', 'error', 'Enter at least one LLM setting to update')
 
@@ -353,15 +355,21 @@ export async function updateLlmAction(formData: FormData): Promise<void> {
   finish('/settings', 'notice', 'Organization LLM settings updated')
 }
 
+export async function leaveOrganizationAction(): Promise<void> {
+  await requireSystemConsole()
+  await clearSelectedOrganization()
+  revalidatePath('/', 'layout')
+  redirect('/organizations')
+}
+
 export async function switchOrganizationAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireSystemConsole()
   const organizationId = field(formData, 'organizationId')
-  const organizations = await getManagedOrganizations()
-  const selected = organizations.find((organization) => organization.id === organizationId)
-  if (!selected) finish('/organizations', 'error', 'Organization not found')
+  const { rows: [selected] } = await getOrganizationDirectory(new URLSearchParams({ id: organizationId }))
+  if (!selected || selected.id !== organizationId) finish('/organizations', 'error', 'Organization not found')
   await setSelectedOrganizationId(selected.id)
   revalidatePath('/', 'layout')
-  finish('/overview', 'notice', `Switched to ${selected.name}`)
+  redirect('/overview')
 }
 
 export type CreateOrganizationState = { error?: string; apiKey?: string; organizationName?: string; organizationId?: string }
@@ -370,7 +378,7 @@ export async function createOrganizationAction(
   _state: CreateOrganizationState,
   formData: FormData,
 ): Promise<CreateOrganizationState> {
-  await requireDashboardSession()
+  await requireSystemConsole()
   const name = field(formData, 'name')
   if (!name) return { error: 'Organization name is required' }
   try {
@@ -383,7 +391,7 @@ export async function createOrganizationAction(
 }
 
 export async function renameOrganizationAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireSystemConsole()
   const organizationId = field(formData, 'organizationId')
   const name = field(formData, 'name')
   if (!organizationId || !name) finish('/organizations', 'error', 'Organization and name are required')

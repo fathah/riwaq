@@ -267,11 +267,41 @@ it('lists more than a thousand agents with deterministic pages, scoped totals an
   })
 })
 
+it('reports only completed replies in the selected organization and time window', async () => {
+  const a = await company('Activity A')
+  const b = await company('Activity B')
+  const path = '/organizations/activity'
+  await api(a.token, 'GET', path, undefined, 403)
+  const days = await a.call('GET', path)
+  expect(days).toHaveLength(30)
+  expect(days.every((d: any) => d.replies === 0 && d.tokens === 0)).toBe(true)
+  for (const [index, org] of [a, a, b].entries()) {
+    const { agent } = await org.agent('Activity ' + index)
+    const [conv] = await sql`INSERT INTO conversations (agent_id,end_user_id) VALUES (${agent.id},${customer}) RETURNING id`
+    await sql`INSERT INTO messages (conversation_id,role,content,completed,tokens,created_at) VALUES
+      (${conv!.id},'assistant','private',true,12,now() - interval '1 day'),
+      (${conv!.id},'assistant','partial',false,50,now()),
+      (${conv!.id},'user','question',true,10,now()),
+      (${conv!.id},'assistant','old',true,500,now() - interval '31 days')`
+  }
+  const result = await a.call('GET', path)
+  expect(result[28]).toEqual({ day: days[28].day, replies: 2, tokens: 24 })
+  expect(result.filter((d: any) => d.replies || d.tokens)).toHaveLength(1)
+  expect((await b.call('GET', path))[28].replies).toBe(1)
+})
+
 it('keeps host provider credentials on the host-selected endpoint', async () => {
   const a = await company('Provider')
   env.OPENAI_API_KEY = 'host-fixture'
   await a.call('PUT', '/organizations/llm', { provider: 'openai', baseUrl: 'https://provider.example.org/v1' })
   expect((await resolveLlmConfig(a.id)).apiKey).toBe('')
+  const { agent } = await a.agent('Support')
+  const error = await a.call('POST', '/agents/' + agent.id + '/chat', { endUserId: customer, message: 'What can you help me with?' }, 400)
+  expect(error.error).toContain('custom chat endpoint needs its own API key')
+  expect(provider.complete).not.toHaveBeenCalled()
+  await a.call('PUT', '/organizations/llm', { baseUrl: null })
+  expect((await resolveLlmConfig(a.id)).apiKey).toBe('host-fixture')
+  await a.call('PUT', '/organizations/llm', { baseUrl: 'https://provider.example.org/v1' })
   await a.call('PUT', '/organizations/llm', { apiKey: 'business-fixture' })
   expect((await resolveLlmConfig(a.id)).apiKey).toBe('business-fixture')
   const b = await company('Other')

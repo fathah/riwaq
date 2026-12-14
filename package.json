@@ -8,6 +8,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "migrate": "tsx src/db/migrate.ts",
+    "embeddings:cloudflare": "tsx scripts/reindex-cloudflare.ts",
     "secrets:rotate": "tsx scripts/rotate-secrets.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

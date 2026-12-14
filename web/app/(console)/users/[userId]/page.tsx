@@ -1,3 +1,4 @@
+import { Icon } from '../../../../components/icons'
 import Link from 'next/link'
 import { directoryPage, pageSize } from '../../../../components/directory'
 import { WorkspacePagination } from '../../../../components/agent-workspace-navigation'
@@ -37,15 +38,14 @@ export default async function UserPage({ params, searchParams }: {
   const path = `/users/${encodeURIComponent(user.id)}`
   return (
     <div className="page-content">
-      <Link className="back-link" href="/users">← Users</Link>
+      <Link className="back-link" href="/users"><Icon name="arrowLeft" /> Users</Link>
       <header className="page-header">
-        <div><span className="eyebrow">Organization user</span><h2>{user.displayName || user.id}</h2><p><code>{user.id}</code> is the canonical ID shared by every connected channel and integration.</p></div>
+        <h2>{user.displayName || user.id}</h2>
         <EditUserModal user={user} />
       </header>
 
       <section className="user-summary-grid">
         <article className="agent-detail-card">
-          <span className="eyebrow">Identity record</span>
           <dl>
             <div><dt>Canonical ID</dt><dd><code>{user.id}</code></dd></div>
             <div><dt>Platform identities</dt><dd>{user.identityCount}</dd></div>
@@ -54,7 +54,7 @@ export default async function UserPage({ params, searchParams }: {
           </dl>
         </article>
         <article className="identity-card">
-          <header className="section-action-header"><div><span className="eyebrow">Cross-channel resolution</span><h3>Connected identities</h3></div><AddUserIdentityModal user={user} /></header>
+          <header className="section-action-header"><div><h3>Connected identities</h3></div><AddUserIdentityModal user={user} /></header>
           {identities.length === 0 ? <div className="compact-empty">No platform identities connected.</div> : <div className="identity-list">{identities.map((identity) => (
             <div className="identity-row" key={identity.id}>
               <div><strong>{identity.provider}</strong><span>{identity.namespace} · <code>{identity.externalUserId}</code></span></div>
@@ -66,14 +66,14 @@ export default async function UserPage({ params, searchParams }: {
 
       <section className="agent-memory-section">
         <header className="section-action-header">
-          <div><span className="eyebrow">Personal knowledge</span><h3>Customer documents</h3><p>Available to every agent during a private chat with this customer.</p></div>
+          <div><h3>Customer documents</h3><p>Available to every agent during a private chat with this customer.</p></div>
           <AddUserCollectionModal userId={user.id} />
         </header>
         <div className="list-card">
           {!collections.length && <p className="compact-empty">No customer documents on this page.</p>}
           {collections.slice(0, pageSize).map(kb => (
             <Link className="row-item row-link" key={kb.id} href={`/knowledge/${kb.id}`}>
-              <strong className="row-copy">{kb.name}</strong><span className="row-open">Open collection →</span>
+              <strong className="row-copy">{kb.name}</strong><span className="row-open">Open collection <Icon name="arrowRight" /></span>
             </Link>
           ))}
         </div>
@@ -82,7 +82,7 @@ export default async function UserPage({ params, searchParams }: {
 
       <section className="agent-memory-section">
         <header className="section-action-header">
-          <div><span className="eyebrow">Durable personalization</span><h3>Customer memory</h3><p>Every agent in this organization can use these facts in private chats with this customer.</p></div>
+          <div><h3>Customer memory</h3><p>Every agent in this organization can use these facts in private chats with this customer.</p></div>
           <div className="memory-row-actions">
             {user.memoryCount > 0 && <ForgetAgentUserModal endUserId={user.id} />}
             <AddUserMemoryModal userId={user.id} />

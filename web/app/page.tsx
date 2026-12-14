@@ -1,6 +1,6 @@
 import { LoginScreen } from '../components/login-screen'
 import { SetupScreen } from '../components/setup-screen'
-import { isDashboardAuthenticated } from '../lib/auth'
+import { dashboardHome, isDashboardAuthenticated } from '../lib/auth'
 import { getDashboardSetup } from '../lib/config'
 import { redirect } from 'next/navigation'
 
@@ -20,6 +20,6 @@ export default async function Home({ searchParams }: PageProps) {
   const setup = getDashboardSetup()
 
   if (!setup.configured) return <SetupScreen issues={setup.issues} apiUrl={setup.publicApiUrl} />
-  if (await isDashboardAuthenticated()) redirect('/overview')
+  if (await isDashboardAuthenticated()) redirect(await dashboardHome())
   return <LoginScreen error={error} apiUrl={setup.config.publicApiUrl} />
 }

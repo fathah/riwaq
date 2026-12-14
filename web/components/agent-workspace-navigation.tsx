@@ -1,13 +1,33 @@
+import { Icon } from './icons'
 import Link from 'next/link'
 
-export function AgentWorkspaceNavigation({ agentId, active }: { agentId: string; active: 'overview' | 'learning' | 'reminders' }) {
-  const root = `/agents/${encodeURIComponent(agentId)}`
+const tabs = [
+  ['overview', 'Overview', 'grid'],
+  ['capabilities', 'Capabilities', 'bolt'],
+  ['memory', 'Memory', 'memory'],
+  ['knowledge', 'Knowledge', 'book'],
+  ['learning', 'Learning review', 'start'],
+  ['reminders', 'Reminders', 'bell'],
+] as const
+
+export function AgentWorkspaceNavigation({ agent, active, children }: {
+  agent: { id: string; name: string }
+  active: typeof tabs[number][0]
+  children?: React.ReactNode
+}) {
+  const root = `/agents/${encodeURIComponent(agent.id)}`
   return (
-    <nav aria-label="Agent workspace" className="agent-workspace-nav">
-      <Link aria-current={active === 'overview' ? 'page' : undefined} href={root}>Overview & memory</Link>
-      <Link aria-current={active === 'learning' ? 'page' : undefined} href={`${root}/learning`}>Learning review</Link>
-      <Link aria-current={active === 'reminders' ? 'page' : undefined} href={`${root}/reminders`}>Reminders</Link>
-    </nav>
+    <>
+      <header className="page-header"><h2>{agent.name}</h2>{children}</header>
+      <nav aria-label="Agent workspace" className="agent-workspace-nav">
+        {tabs.map(([tab, label, icon]) => (
+          <Link key={tab} aria-current={active === tab ? 'page' : undefined}
+            href={tab === 'overview' ? root : `${root}/${tab}`}>
+            <Icon name={icon} /> {label}
+          </Link>
+        ))}
+      </nav>
+    </>
   )
 }
 
@@ -26,9 +46,9 @@ export function WorkspacePagination({ path, page, status, search, hasMore, field
   if (page === 1 && !hasMore) return null
   return (
     <nav aria-label="Result pages" className="workspace-pagination">
-      {page > 1 ? <Link className="button button-secondary" href={pageUrl(page - 1)}>← Previous</Link> : <span />}
+      {page > 1 ? <Link className="button button-secondary" href={pageUrl(page - 1)}><Icon name="arrowLeft" /> Previous</Link> : <span />}
       <span>Page {page}</span>
-      {hasMore ? <Link className="button button-secondary" href={pageUrl(page + 1)}>Next →</Link> : <span />}
+      {hasMore ? <Link className="button button-secondary" href={pageUrl(page + 1)}>Next <Icon name="arrowRight" /></Link> : <span />}
     </nav>
   )
 }
