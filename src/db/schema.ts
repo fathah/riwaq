@@ -103,9 +103,10 @@ export const knowledgeBases = pgTable('knowledge_bases', {
   name: text('name').notNull(),
   // true = the private KB auto-created for a single agent.
   isDefault: boolean('is_default').notNull().default(false),
-  // Owner of a private KB (null for shared KBs). DB constraints enforce exactly
-  // one private KB per agent and that private ⇔ owner-present. See 0003.
+  // Owner of an agent or customer KB (null only for org-wide shared knowledge).
   agentId: uuid('agent_id').references(() => agents.id, { onDelete: 'cascade' }),
+  // A customer KB is bound to both its owning agent and canonical org customer.
+  endUserId: text('end_user_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -134,6 +135,8 @@ export const documents = pgTable('documents', {
   name: text('name').notNull(),
   source: text('source').notNull().default('text'), // 'file' | 'text'
   status: text('status').notNull().default('processing'), // processing | ready | error
+  // Logical characters reserved while source/indexing is pending, then indexed.
+  storageChars: integer('storage_chars').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 })
 
@@ -158,6 +161,7 @@ export const conversations = pgTable('conversations', {
     .notNull()
     .references(() => agents.id, { onDelete: 'cascade' }),
   endUserId: text('end_user_id').notNull(),
+  visibility: text('visibility').notNull().default('private'),
   summary: text('summary'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 })
@@ -175,6 +179,11 @@ export const messages = pgTable('messages', {
   completed: boolean('completed').notNull().default(true),
   actions: jsonb('actions').notNull().default([]),
   usageEstimated: boolean('usage_estimated').notNull().default(false),
+  reminderExtractionPlan: jsonb('reminder_extraction_plan'),
+  memoryExtracted: boolean('memory_extracted').notNull().default(false),
+  privateQueryKey: text('private_query_key'),
+  readPlan: jsonb('read_plan'),
+  routing: jsonb('routing'),
   tokens: integer('tokens').notNull().default(0),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 })
@@ -269,8 +278,10 @@ export const memories = pgTable('memories', {
   endUserId: text('end_user_id'), // nullable: agent-wide vs per-end-user fact
   fact: text('fact').notNull(),
   embedding: vector('embedding', { dimensions: EMBEDDING_DIM }).notNull(),
+  sourceCreatedAt: timestamp('source_created_at', { withTimezone: true, mode: 'string' }),
+  sourceMessageId: uuid('source_message_id'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-})
+}, (t) => [index('idx_memories_agent_user').on(t.agentId, t.endUserId)])
 
 export const topics = pgTable('topics', {
   id: uuid('id').primaryKey().defaultRandom(),

@@ -113,10 +113,24 @@ describe('private learning candidates', () => {
       name: 'Legacy learned answer', source: 'learned', status: 'error' }).returning()
     await db.update(learnedAnswers).set({ promotedDocumentId: legacyDocument!.id }).where(eq(learnedAnswers.id, row.id))
     const rawText = `Q: ${row.question}\nA: ${row.answer}`
+    await db.insert(chunks).values({ documentId: legacyDocument!.id, knowledgeBaseId: a.privateKbId, content: rawText,
+      embedding: [1, 0, 0, 0, 0, 0, 0, 0] })
+    const path = `/knowledge-bases/${a.privateKbId}/documents`
+    const customer = token(a.orgId, 'customer')
+    const expectHidden = async () => {
+      expect((await api('GET', path, customer)).json).toEqual([])
+      expect((await api('GET', `${path}/${legacyDocument!.id}`, customer)).status).toBe(404)
+    }
+    await expectHidden()
+    expect((await api('GET', `${path}/${legacyDocument!.id}`, a.key)).json.chunks[0].content).toEqual(rawText)
     await expect(performIngest(legacyDocument!.id, a.privateKbId, rawText)).rejects.toThrow('exact reviewed')
     expect(await searchChunks(a.agentId, [1, 0, 0, 0, 0, 0, 0, 0])).toEqual([])
     await api('POST', endpoint(a.agentId, row.id), a.key, review)
+    await expectHidden()
     expect(await processPendingLearnedPromotions()).toBe(1)
+    const published = await api('GET', `${path}/${legacyDocument!.id}`, customer)
+    expect(published.json.chunks[0].content).toContain(review.answer)
+    expect(JSON.stringify(published.json)).not.toContain('SECRET-123')
     // An old queue's failure handler must not mark this newly reviewed ready
     // document as errored when its stale raw payload is rejected.
     await ingestText(legacyDocument!.id, a.privateKbId, rawText)
@@ -125,6 +139,30 @@ describe('private learning candidates', () => {
     const content = (await searchChunks(a.agentId, [1, 0, 0, 0, 0, 0, 0, 0])).map(chunk => chunk.content).join(' ')
     expect(content).toContain(review.answer)
     expect(content).not.toContain('SECRET-123')
+  })
+
+  it('reopens review on deletion and prevents a late worker from republishing or retrying', async () => {
+    const a = await makeOrgAgent('delete-publication')
+    const row = await candidate(a)
+    const current = async () => (await db.select().from(learnedAnswers).where(eq(learnedAnswers.id, row.id)))[0]!
+    const remove = async (id: string) => {
+      const result = await api('DELETE', `/knowledge-bases/${a.privateKbId}/documents/${id}`, a.key)
+      expect(result.status).toBe(200)
+    }
+    const pending = { status: 'pending', promotedDocumentId: null, publicationClaimId: null, publicationRetryAt: null,
+      publicationLeaseUntil: null, reviewedAt: null, publishedAnswer: null, publishedQuestion: null, distinctUserCount: 1 }
+    await api('POST', endpoint(a.agentId, row.id), a.key, review)
+    expect(await processPendingLearnedPromotions()).toBe(1)
+    await remove((await current()).promotedDocumentId!)
+    expect(await current()).toMatchObject(pending)
+    expect(await searchChunks(a.agentId, [1, 0, 0, 0, 0, 0, 0, 0])).toEqual([])
+
+    expect((await api('POST', endpoint(a.agentId, row.id), a.key, review)).status).toBe(202)
+    vi.mocked(performIngest).mockImplementationOnce(async id => { await remove(id) })
+    expect(await processPendingLearnedPromotions()).toBe(0)
+    expect(await current()).toMatchObject(pending)
+    expect((await api('POST', endpoint(a.agentId, row.id, 'retry'), a.key)).status).toBe(409)
+    expect(await processPendingLearnedPromotions(new Date(Date.now() + 86_400_000))).toBe(0)
   })
 
   it('retains durable intent on provider failure, retries with one document, and recovers an expired claim', async () => {

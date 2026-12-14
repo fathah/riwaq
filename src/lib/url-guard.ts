@@ -1,4 +1,5 @@
 import { lookup } from 'node:dns/promises'
+import { isIP } from 'node:net'
 
 // SSRF guard for tenant-supplied URLs (org LLM `baseUrl`). A multi-tenant server
 // must never let an authenticated tenant point our egress at internal services
@@ -49,6 +50,9 @@ const V4_BLOCKS: [string, number][] = [
   ['172.16.0.0', 12], // RFC1918 private
   ['192.0.0.0', 24], // IETF protocol assignments
   ['192.168.0.0', 16], // RFC1918 private
+  ['192.0.2.0', 24],
+  ['198.51.100.0', 24],
+  ['203.0.113.0', 24],
   ['198.18.0.0', 15], // benchmarking
   ['224.0.0.0', 4], // multicast
   ['240.0.0.0', 4], // reserved / 255.255.255.255
@@ -68,10 +72,24 @@ function v4IsBlocked(ip: string): boolean {
 /** True if an IP literal (v4 or v6) is private, loopback, link-local, or reserved. */
 export function isBlockedIp(ip: string): boolean {
   const raw = ip.trim().replace(/^\[|\]$/g, '')
+  if (!isIP(raw)) return true
   if (raw.includes('.') && !raw.includes(':')) return v4IsBlocked(raw)
 
   // IPv6
-  const lower = raw.toLowerCase()
+  let lower = raw.toLowerCase()
+  const dotted = lower.match(/(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/)
+  if (dotted) lower = lower.slice(0,dotted.index) + ((Number(dotted[1])<<8)|Number(dotted[2])).toString(16)+':'+((Number(dotted[3])<<8)|Number(dotted[4])).toString(16)
+  if (!lower.includes('.')) {
+    const halves = lower.split('::')
+    const left = halves[0] ? halves[0].split(':') : []
+    const right = halves[1] ? halves[1].split(':') : []
+    const words = (halves.length === 2 ? [...left, ...Array(8-left.length-right.length).fill('0'), ...right] : left).map(x => parseInt(x,16))
+    if (words.length !== 8) return true
+    if (words.slice(0,5).every(x => x === 0) && words[5] === 0xffff) return v4IsBlocked(`${words[6]! >> 8}.${words[6]! & 255}.${words[7]! >> 8}.${words[7]! & 255}`)
+    if ((words[0]! & 0xe000) !== 0x2000 || words[0] === 0x2002 ||
+        (words[0] === 0x2001 && (words[1]! < 0x200 || words[1] === 0xdb8)) ||
+        (words[0] === 0x3fff && words[1]! < 0x1000)) return true
+  }
   if (lower === '::1' || lower === '::' || lower === '') return true
   // IPv4-mapped/embedded (::ffff:a.b.c.d or ::a.b.c.d) → judge the embedded v4.
   const embedded = lower.match(/(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})$/)

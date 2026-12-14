@@ -2,6 +2,8 @@
 // with the routes; served at GET /openapi.json. Bodies/queries are validated with
 // zod at the route layer — this document is the published contract.
 
+import { evaluationPaths } from './evaluation-openapi'
+
 const agentIdParam = {
   name: 'id',
   in: 'path',
@@ -15,15 +17,37 @@ const pageParams = [
   { name: 'offset', in: 'query', required: false, schema: { type: 'integer', minimum: 0 } },
 ] as const
 
+const idempotencyKey = {
+  name: 'Idempotency-Key', in: 'header', schema: { type: 'string', maxLength: 200 },
+  description: 'Use a unique value per logical request. Retry with the same input to resume saved tool actions. The provider may regenerate the final text.',
+} as const
+const skillScope = [agentIdParam, {
+  name: 'endUserId', in: 'query', schema: { type: 'string', minLength: 1, maxLength: 500 },
+  description: 'Required with an operator key. A customer token always selects its signed identity.',
+}] as const
+const skillSecurity = [{ orgApiKey: [] }, { endUserToken: [] }, { customerBearer: [] }]
+const skillId = { type: 'string', pattern: '^[0-9a-f]{64}$' }
+const learnedSkill = {
+  type: 'object', required: ['id', 'trigger', 'steps'], properties: {
+    id: skillId, trigger: { type: 'string' },
+    steps: { type: 'array', minItems: 2, maxItems: 4, items: {
+      type: 'object', required: ['name', 'args'], properties: {
+        name: { enum: ['current_time', 'list_schedules', 'list_memories', 'list_reminders'] },
+        args: { type: 'object', properties: { status: { enum: ['scheduled', 'firing', 'completed', 'error', 'cancelled'] } }, additionalProperties: false },
+      },
+    } },
+  },
+}
+
 export const openApiDocument = {
   openapi: '3.1.0',
   info: {
     title: 'Riwaq API',
-    version: '1.6.0',
+    version: '1.7.0',
     description:
       'Multi-tenant AI agent infrastructure: RAG + per-agent memory + question analytics, ' +
-      'reviewed knowledge publication, scoped chat tools, recoverable reminders with webhook or private Telegram delivery, and an ' +
-      'OpenAI-compatible chat surface. Shared knowledge bases are readable by every agent in their organization.',
+      'customer-private knowledge, intent routing, encrypted business API tools, cron workflows, WhatsApp/Telegram delivery and an ' +
+      'OpenAI-compatible chat surface. Customer tokens can authenticate scoped routes without an organization API key.',
   },
   servers: [{ url: '/' }],
   tags: [
@@ -40,6 +64,8 @@ export const openApiDocument = {
     { name: 'Reminders' },
     { name: 'Channels' },
     { name: 'Ops' },
+    { name: 'Integrations' },
+    { name: 'Schedules' },
   ],
   components: {
     securitySchemes: {
@@ -52,8 +78,9 @@ export const openApiDocument = {
         type: 'apiKey',
         in: 'header',
         name: 'X-End-User-Token',
-        description: 'Short-lived HMAC token signed by the org backend; required for end-user chat and feedback in production.',
+        description: 'Short-lived scoped token issued by POST /users/{userId}/token. Send without an organization API key from public clients. The deployment signing master stays operator-only.',
       },
+      customerBearer: { type:'http', scheme:'bearer', description:'Signed customer token used directly as an OpenAI SDK API key; grants customer scope only.' },
       adminToken: {
         type: 'apiKey',
         in: 'header',
@@ -111,7 +138,7 @@ export const openApiDocument = {
       },
       NativeChatResult: {
         type: 'object',
-        required: ['conversationId', 'messageId', 'answer', 'citations', 'model', 'usage', 'finishReason', 'actions', 'usageEstimated'],
+        required: ['conversationId', 'messageId', 'answer', 'citations', 'model', 'usage', 'finishReason', 'actions', 'usageEstimated', 'routing'],
         properties: {
           conversationId: { type: 'string', format: 'uuid' },
           messageId: { type: 'string', format: 'uuid', description: 'Persisted assistant message ID to use for feedback.' },
@@ -125,6 +152,7 @@ export const openApiDocument = {
           finishReason: { type: 'string', enum: ['stop', 'length', 'tool_use', 'content_filter', 'other'] },
           actions: { type: 'array', items: { $ref: '#/components/schemas/AgentAction' } },
           usageEstimated: { type: 'boolean', description: 'True when any provider usage was unavailable and estimated; usage includes all tool-loop model rounds.' },
+          routing: { type: ['object','null'], properties: { route: {type:'string',enum:['conversation','knowledge','memory','action','clarify']}, source:{type:'string',enum:['fast','model','fallback','disabled']}, reason:{type:'string'} } },
         },
       },
       CreateAgentRequest: {
@@ -314,6 +342,62 @@ export const openApiDocument = {
     },
   },
   paths: {
+    ...evaluationPaths,
+    '/users/{userId}/token': {
+      post:{tags:['Users'],summary:'Operator: issue an expiring organization-bound customer token',security:[{orgApiKey:[]}],parameters:[{name:'userId',in:'path',required:true,schema:{type:'string'}}],requestBody:{content:{'application/json':{schema:{type:'object',additionalProperties:false,properties:{expiresInSeconds:{type:'integer',minimum:60,maximum:86400,default:3600}}}}}},responses:{'201':{description:'Token and expiresAt; Cache-Control no-store'},'403':{description:'Operator credentials required'},'404':{description:'Customer not found'}}},
+    },
+    '/agents/{id}/customer-knowledge-bases': {
+      get:{tags:['Knowledge'],summary:'List customer-private knowledge collections',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam,{name:'endUserId',in:'query',schema:{type:'string'}}],responses:{'200':{description:'Own customer collections, or operator-selected customer'}}},
+      post:{tags:['Knowledge'],summary:'Create a customer-private collection; signed identity overrides caller scope',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam],requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['name'],properties:{name:{type:'string',maxLength:200},endUserId:{type:'string',maxLength:500}}}}}},responses:{'201':{description:'Customer-private collection'},'403':{description:'Customer scope mismatch'}}},
+    },
+    '/integration-secrets': {
+      get:{tags:['Integrations'],summary:'Operator: list integration credential metadata; values never returned',security:[{orgApiKey:[]}],responses:{'200':{description:'Secret metadata'}}},
+      post:{tags:['Integrations'],summary:'Operator: create or rotate an encrypted integration credential',security:[{orgApiKey:[]}],requestBody:{required:true,content:{'application/json':{schema:{type:'object',additionalProperties:false,required:['name','value'],properties:{name:{type:'string'},value:{type:'string',writeOnly:true,maxLength:4000}}}}}},responses:{'201':{description:'Secret metadata'},'400':{description:'Encryption or input configuration invalid'}}},
+    },
+    '/agents/{id}/api-tools': {
+      get:{tags:['Integrations'],summary:'Operator: list configured business API tools',security:[{orgApiKey:[]}],parameters:[agentIdParam],responses:{'200':{description:'Configured tools without credentials'}}},
+      post:{tags:['Integrations'],summary:'Operator: configure an allowlisted HTTP tool with a bounded JSON parameter schema',security:[{orgApiKey:[]}],parameters:[agentIdParam],requestBody:{required:true,content:{'application/json':{schema:{type:'object',additionalProperties:false,required:['name','description','method','url','parameters'],properties:{name:{type:'string',pattern:'^[a-z][a-z0-9_]{0,47}$'},description:{type:'string',maxLength:1000},method:{type:'string',enum:['GET','POST','PUT','PATCH','DELETE']},url:{type:'string',description:'HTTPS endpoint; optional canonical {customerId}, {organizationId}, {agentId} substitutions'},parameters:{type:'object',description:'Bounded object JSON schema; no refs or regex'},secretId:{type:['string','null'],format:'uuid'},authHeader:{type:'string'},authScheme:{type:'string',enum:['bearer','raw']},allowScheduled:{type:'boolean',default:false},dataScope:{type:'string',enum:['customer','public'],default:'customer'},enabled:{type:'boolean',default:true},idempotencyHeader:{type:'string'}}}}}},responses:{'201':{description:'Created'},'400':{description:'Invalid schema, endpoint, or credential scope'}}},
+    },
+    '/agents/{id}/api-tools/{toolId}': {
+      patch:{tags:['Integrations'],summary:'Operator: enable or revoke an API tool',security:[{orgApiKey:[]}],parameters:[agentIdParam,{name:'toolId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['enabled'],properties:{enabled:{type:'boolean'}}}}}},responses:{'200':{description:'Updated'},'404':{description:'Tool not found'}}},
+      delete:{tags:['Integrations'],summary:'Operator: delete an API tool',security:[{orgApiKey:[]}],parameters:[agentIdParam,{name:'toolId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],responses:{'200':{description:'Deleted'},'404':{description:'Tool not found'}}},
+    },
+    '/agents/{id}/api-tool-runs': {
+      get:{tags:['Integrations'],summary:'Operator: inspect external action status and stable idempotency keys without response bodies',security:[{orgApiKey:[]}],parameters:[agentIdParam,{name:'endUserId',in:'query',schema:{type:'string'}},...pageParams],responses:{'200':{description:'Scoped action status and resolution audit'},'403':{description:'Operator access required'}}},
+    },
+    '/agents/{id}/api-tool-runs/{runId}/resolve': {
+      post:{tags:['Integrations'],summary:'Operator: record an externally verified uncertain outcome without resending an action',security:[{orgApiKey:[]}],parameters:[agentIdParam,{name:'runId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],requestBody:{required:true,content:{'application/json':{schema:{type:'object',additionalProperties:false,required:['resolution','summary','confirmedExternalOutcome'],properties:{resolution:{type:'string',enum:['succeeded','failed']},summary:{type:'string',minLength:1,maxLength:500},confirmedExternalOutcome:{const:true}}}}}},responses:{'200':{description:'Resolved outcome and audit'},'400':{description:'External verification required'},'409':{description:'Completed or actively leased action'}}},
+    },
+    '/agents/{id}/schedules': {
+      get:{tags:['Schedules'],summary:'List scoped saved workflows',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam,...pageParams],responses:{'200':{description:'Customer-scoped workflows; operators may select endUserId'}}},
+      post:{tags:['Schedules'],summary:'Create a timezone-aware cron or one-off workflow',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam],requestBody:{required:true,content:{'application/json':{schema:{type:'object',additionalProperties:false,required:['title','prompt','timezone'],properties:{title:{type:'string',maxLength:200},prompt:{type:'string',maxLength:4000},timezone:{type:'string'},cronExpression:{type:'string',description:'Five numeric fields; mutually exclusive with runAt'},runAt:{type:'string',description:'ISO datetime; mutually exclusive with cronExpression'},endUserId:{type:'string'},idempotencyKey:{type:'string',maxLength:200}}}}}},responses:{'201':{description:'Workflow with nextRunAt'},'400':{description:'Invalid or too-frequent cron, time, or missing delivery route'},'403':{description:'Customer scope mismatch'}}},
+    },
+    '/agents/{id}/schedules/{scheduleId}': {
+      get:{tags:['Schedules'],summary:'Read an owned workflow',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam,{name:'scheduleId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],responses:{'200':{description:'Workflow'},'404':{description:'Not found in scope'}}},
+      delete:{tags:['Schedules'],summary:'Cancel an owned workflow',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam,{name:'scheduleId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],responses:{'200':{description:'Cancelled'},'404':{description:'Not cancellable in scope'}}},
+    },
+    '/agents/{id}/schedules/{scheduleId}/runs': {
+      get:{tags:['Schedules'],summary:'Owned workflow execution and delivery history',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam,{name:'scheduleId',in:'path',required:true,schema:{type:'string',format:'uuid'}},...pageParams],responses:{'200':{description:'Runs'},'404':{description:'Not found in scope'}}},
+    },
+    '/agents/{id}/schedules/{scheduleId}/retry': {
+      post:{tags:['Schedules'],summary:'Retry a failed or abandoned owned workflow',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam,{name:'scheduleId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],responses:{'202':{description:'Retry accepted'},'404':{description:'No retryable workflow in scope'}}},
+    },
+    '/knowledge-bases/{kbId}/ingestion-jobs': {
+      get:{tags:['Knowledge'],summary:'Operator: inspect durable ingestion recovery metadata',security:[{orgApiKey:[]}],parameters:[{name:'kbId',in:'path',required:true,schema:{type:'string',format:'uuid'}},...pageParams],responses:{'200':{description:'Outbox status; source text omitted'},'403':{description:'Operator access required'}}},
+    },
+    '/knowledge-bases/{kbId}/ingestion-jobs/{docId}/retry': {
+      post:{tags:['Knowledge'],summary:'Operator: retry retained ingestion source',security:[{orgApiKey:[]}],parameters:[{name:'kbId',in:'path',required:true,schema:{type:'string',format:'uuid'}},{name:'docId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],responses:{'202':{description:'Retry accepted'},'404':{description:'No retryable job in scope'}}},
+    },
+    '/agents/{id}/channels/whatsapp': {
+      post:{tags:['Channels'],summary:'Operator: connect a registered WhatsApp Cloud API phone',security:[{orgApiKey:[]}],parameters:[agentIdParam],requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['phoneNumberId','businessAccountId','accessToken','appSecret','verifyToken'],properties:{phoneNumberId:{type:'string'},businessAccountId:{type:'string'},accessToken:{type:'string',writeOnly:true},appSecret:{type:'string',writeOnly:true},verifyToken:{type:'string',writeOnly:true,minLength:24},apiVersion:{type:'string',default:'v27.0'},groupsEnabled:{type:'boolean',default:false},reminderTemplateName:{type:'string'},reminderTemplateLanguage:{type:'string'}}}}}},responses:{'201':{description:'Encrypted connection metadata'},'409':{description:'Already connected'},'502':{description:'Graph API verification failed'}}},
+    },
+    '/agents/{id}/channels/{channelId}/whatsapp': {
+      patch:{tags:['Channels'],summary:'Operator: rotate WhatsApp connection credentials',security:[{orgApiKey:[]}],parameters:[agentIdParam,{name:'channelId',in:'path',required:true,schema:{type:'string',format:'uuid'}}],responses:{'200':{description:'Updated metadata; secrets omitted'},'404':{description:'Not found'}}},
+    },
+    '/webhooks/whatsapp/{channelId}': {
+      get:{tags:['Channels'],summary:'Meta webhook verification challenge',parameters:[{name:'channelId',in:'path',required:true,schema:{type:'string',format:'uuid'}},{name:'hub.mode',in:'query',required:true,schema:{type:'string',enum:['subscribe']}},{name:'hub.verify_token',in:'query',required:true,schema:{type:'string'}},{name:'hub.challenge',in:'query',required:true,schema:{type:'string'}}],responses:{'200':{description:'Challenge'},'403':{description:'Invalid verification'}}},
+      post:{tags:['Channels'],summary:'Raw-body HMAC-verified Meta event intake',parameters:[{name:'channelId',in:'path',required:true,schema:{type:'string',format:'uuid'}},{name:'X-Hub-Signature-256',in:'header',required:true,schema:{type:'string'}}],responses:{'200':{description:'Durably accepted/deduplicated'},'401':{description:'Signature rejected'},'503':{description:'Retry required; intake unavailable'}}},
+    },
     // --- Ops ---
     '/health': {
       get: { tags: ['Ops'], summary: 'Liveness and database health', responses: { '200': { description: 'Healthy' }, '503': { description: 'Unavailable' } } },
@@ -505,6 +589,12 @@ export const openApiDocument = {
     '/agents/{id}/channels/{channelId}': {
       delete: { tags: ['Channels'], summary: 'Stop polling and remove a messaging connection', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'channelId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'Disconnected' }, '404': { description: 'Channel not found' } } },
     },
+    '/agents/{id}/channel-events': {
+      get: { tags: ['Channels'], summary: 'Operator: inspect delivery events and bounded automatic retry state (message content omitted)', security: [{ orgApiKey: [] }], parameters: [agentIdParam, ...pageParams], responses: { '200': { description: 'Paginated events with queueState, attempts, and automaticRetryExhausted' }, '403': { description: 'Operator access required' }, '404': { description: 'Agent not found' } } },
+    },
+    '/agents/{id}/channel-events/{eventId}/retry': {
+      post: { tags: ['Channels'], summary: 'Operator: reset the attempt budget and retry an idle failed delivery event', security: [{ orgApiKey: [] }], parameters: [agentIdParam, { name: 'eventId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '202': { description: 'Retry accepted' }, '403': { description: 'Operator access required' }, '404': { description: 'Event not found in this organization and agent' }, '409': { description: 'Event is active/completed or channel is inactive' } } },
+    },
 
     // --- Knowledge bases + documents ---
     '/knowledge-bases': {
@@ -533,12 +623,12 @@ export const openApiDocument = {
         security: [{ orgApiKey: [] }],
         parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
         requestBody: { content: { 'multipart/form-data': { schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' }, name: { type: 'string' } } } }, 'application/json': { schema: { type: 'object', properties: { text: { type: 'string' }, name: { type: 'string' } } } } } },
-        responses: { '202': { description: 'Accepted (processing)' }, '413': { description: 'Too large' }, '429': { description: 'Storage quota exceeded' } },
+        responses: { '202': { description: 'Accepted (processing)' }, '413': { description: 'Too large' }, '422': { description: 'No searchable text' }, '429': { description: 'Storage quota exceeded' } },
       },
       get: { tags: ['Knowledge'], summary: 'List documents in a KB (paginated)', security: [{ orgApiKey: [] }], parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, ...pageParams], responses: { '200': { description: 'Documents' } } },
     },
     '/agents/{id}/documents': {
-      post: { tags: ['Knowledge'], summary: "Convenience: upload into the agent's private KB", security: [{ orgApiKey: [] }], parameters: [agentIdParam], responses: { '202': { description: 'Accepted' } } },
+      post: { tags: ['Knowledge'], summary: "Convenience: upload into the agent's private KB", security: [{ orgApiKey: [] }], parameters: [agentIdParam], responses: { '202': { description: 'Accepted' }, '422': { description: 'No searchable text' } } },
     },
     '/knowledge-bases/{kbId}/documents/{docId}': {
       get: { tags: ['Knowledge'], summary: 'Inspect a document and its indexed text chunks', security: [{ orgApiKey: [] }], parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'docId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, ...pageParams], responses: { '200': { description: 'Document and indexed chunks' }, '404': { description: 'Not found' } } },
@@ -555,9 +645,9 @@ export const openApiDocument = {
         tags: ['Chat'],
         summary: 'Run the canonical Riwaq chat pipeline',
         description: 'Add ?stream=1 for SSE: meta includes conversationId/messageId/citations/model; token carries text; done includes messageId/answer/citations/actions/usage/usageEstimated/finishReason. Final citations include sources found by knowledge-search tools. Add ?format=openai for the OpenAI projection. Interrupted answers are stored as incomplete and cannot receive feedback or enter learning.',
-        security: [{ orgApiKey: [], endUserToken: [] }],
+        security: [{ orgApiKey: [], endUserToken: [] }, { endUserToken: [] }, { customerBearer: [] }],
         parameters: [
-          agentIdParam,
+          agentIdParam, idempotencyKey,
           { name: 'stream', in: 'query', required: false, schema: { type: 'string', enum: ['1'] } },
           { name: 'format', in: 'query', required: false, schema: { type: 'string', enum: ['native', 'openai'] } },
         ],
@@ -567,6 +657,7 @@ export const openApiDocument = {
           '401': { description: 'Authentication failed' },
           '403': { description: 'Conversation belongs to another end user' },
           '404': { description: 'Agent or conversation not found' },
+          '409': { description: 'Request key already active or used for a different request' },
           '429': { description: 'Rate or quota exceeded' },
         },
       },
@@ -575,15 +666,46 @@ export const openApiDocument = {
       post: {
         tags: ['Chat'],
         summary: 'Rate a completed assistant message belonging to the authenticated user',
-        description: 'Up creates an operator-only review signal; it never authorizes publication. Down retracts this message’s endorsement. End-user tokens are required in production except trusted admin-scoped console requests.',
-        security: [{ orgApiKey: [], endUserToken: [] }],
+        description: 'Up creates an operator review signal. Down retracts the endorsement. A first eligible private factual downvote without a correction can use the provider to find an exact supporting knowledge passage. Send text to correct the answer privately or null to clear it. Corrections apply to the same question, customer and agent.',
+        security: [{ orgApiKey: [], endUserToken: [] }, { endUserToken: [] }, { customerBearer: [] }],
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
-        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['rating'], properties: { rating: { type: 'string', enum: ['up', 'down'] } } } } } },
-        responses: { '200': { description: 'Recorded' }, '401': { description: 'Missing or invalid identity token' }, '404': { description: 'Owned message not found' }, '409': { description: 'Answer is incomplete' } },
+        requestBody: { required: true, content: { 'application/json': { schema: { oneOf: [
+          { type: 'object', required: ['rating'], properties: { rating: { const: 'up' } }, additionalProperties: false },
+          { type: 'object', required: ['rating'], properties: { rating: { const: 'down' }, correction: { type: ['string','null'], minLength: 1, maxLength: 2000 } } },
+        ] } } } },
+        responses: {
+          '200': { description: 'Feedback saved. Eligible private downvotes include correction or null.', content: { 'application/json': { schema: {
+            type: 'object', required: ['ok'], properties: {
+              ok: { const: true },
+              correction: { type: ['object','null'], required: ['source','text'], properties: {
+                text: { type: 'string' }, source: { enum: ['customer','knowledge'] }, documentName: { type: 'string' },
+                documentId: { type: 'string', format: 'uuid' }, chunkId: { type: 'string', format: 'uuid' },
+              } },
+            },
+          } } } },
+          '400': { description: 'Invalid rating or correction' }, '401': { description: 'Missing or invalid identity token' }, '404': { description: 'Owned message not found' }, '409': { description: 'Answer is incomplete or cannot accept a private correction' },
+        },
       },
     },
 
     // --- Analytics + self-learning ---
+    '/agents/{id}/learned-skills': {
+      get: {
+        tags: ['Self-learning'], summary: 'List private read-only routines for one customer',
+        security: skillSecurity, parameters: [...skillScope, ...pageParams],
+        responses: {
+          '200': { description: 'Active skills', content: { 'application/json': { schema: { type: 'array', items: learnedSkill } } } },
+          '400': { description: 'Missing customer identity' }, '403': { description: 'Customer scope mismatch' }, '404': { description: 'Agent not found' },
+        },
+      },
+    },
+    '/agents/{id}/learned-skills/{skillId}': {
+      delete: {
+        tags: ['Self-learning'], summary: 'Forget a learned routine while preserving chat history',
+        security: skillSecurity, parameters: [...skillScope, { name: 'skillId', in: 'path', required: true, schema: skillId }],
+        responses: { '200': { description: 'Forgotten' }, '400': { description: 'Missing customer identity' }, '403': { description: 'Customer scope mismatch' }, '404': { description: 'Skill or agent not found' } },
+      },
+    },
     '/agents/{id}/learning-jobs': {
       get: { tags: ['Self-learning'], summary: 'List operator-visible background learning jobs', security: [{ orgApiKey: [] }], parameters: [agentIdParam, ...pageParams], responses: { '200': { description: 'Jobs without raw payloads', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/LearningJob' } } } } }, '403': { description: 'Operator access required; end-user-scoped requests are rejected' }, '404': { description: 'Agent not found' } } },
     },
@@ -649,13 +771,16 @@ export const openApiDocument = {
       post: {
         tags: ['OpenAI-compatible'],
         summary: 'OpenAI-compatible chat completions',
+        parameters: [idempotencyKey],
         description: 'model = agent id or name. Client system messages are ignored; history is client-owned. Built-in tools execute server-side. riwaq contains conversationId, messageId, citations, actions, usageEstimated. stream:true emits chat.completion.chunk frames ending in [DONE], with riwaq on the final frame.',
-        security: [{ orgApiKey: [], endUserToken: [] }],
-        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['model', 'messages'], properties: { model: { type: 'string' }, messages: { type: 'array' }, stream: { type: 'boolean' }, user: { type: 'string' }, timezone: { type: 'string', maxLength: 100, description: 'Riwaq extension: IANA timezone for this user.' }, max_tokens: { type: 'integer' }, max_completion_tokens: { type: 'integer' }, temperature: { type: 'number' }, stream_options: { type: 'object' } } } } } },
+        security: [{ orgApiKey: [], endUserToken: [] }, { endUserToken: [] }, { customerBearer: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['model', 'messages'], properties: { model: { type: 'string' }, messages: { type: 'array' }, stream: { type: 'boolean' }, user: { type: 'string' }, conversationId: { type:'string', format:'uuid', description:'Pass riwaq.conversationId from the earlier turn to confirm a pending action in the same conversation.' }, timezone: { type: 'string', maxLength: 100, description: 'Riwaq extension: IANA timezone for this user.' }, max_tokens: { type: 'integer' }, max_completion_tokens: { type: 'integer' }, temperature: { type: 'number' }, stream_options: { type: 'object' } } } } } },
         responses: {
           '200': { description: 'chat.completion (or SSE stream)' },
           '400': { description: 'Invalid request', content: { 'application/json': { schema: { $ref: '#/components/schemas/OpenAIError' } } } },
-          '404': { description: 'model_not_found', content: { 'application/json': { schema: { $ref: '#/components/schemas/OpenAIError' } } } },
+          '403': { description: 'Conversation belongs to another user' },
+          '404': { description: 'Model or conversation not found', content: { 'application/json': { schema: { $ref: '#/components/schemas/OpenAIError' } } } },
+          '409': { description: 'Request key already active or used for a different request' },
           '429': { description: 'Rate or quota exceeded' },
         },
       },

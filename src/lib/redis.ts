@@ -1,3 +1,4 @@
+import { logError } from './log-error'
 import IORedis, { type Redis } from 'ioredis'
 import { env } from '../env'
 
@@ -23,7 +24,7 @@ export function getRedis(): Redis | null {
       lazyConnect: false,
       retryStrategy: (times) => Math.min(times * 200, 2000),
     })
-    client.on('error', (err) => console.error('[redis] connection error:', err.message))
+    client.on('error', (err) => logError('redis.connection_failed', err))
   }
   return client
 }

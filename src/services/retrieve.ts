@@ -1,4 +1,4 @@
-import { and, inArray, eq, or, sql, cosineDistance } from 'drizzle-orm'
+import { and, inArray, eq, isNull, or, sql, cosineDistance } from 'drizzle-orm'
 import { db } from '../db/client'
 import { agents, chunks, documents, knowledgeBases } from '../db/schema'
 import { env } from '../env'
@@ -14,11 +14,22 @@ export type RetrievedChunk = {
 }
 
 /**
- * The set of KBs an agent can read = its private KB + every shared KB in its
- * organization. "Shared" is intentionally organization-wide; requiring a hidden
- * second link step made correctly indexed knowledge invisible to every agent.
+ * An agent can read its default KB and organization-wide shared knowledge.
+ * A private customer turn can additionally read that customer's KBs owned by
+ * this agent. Omitting customer scope or using group delivery excludes them.
  */
-export async function resolveAgentKbIds(agentId: string): Promise<string[]> {
+export type KnowledgeScope = { endUserId?: string; visibility?: 'private' | 'group' }
+
+function scopePredicate(agentId: string, scope: KnowledgeScope) {
+  return or(
+    and(isNull(knowledgeBases.endUserId), or(eq(knowledgeBases.isDefault, false), eq(knowledgeBases.agentId, agentId))),
+    scope.endUserId && scope.visibility !== 'group'
+      ? and(eq(knowledgeBases.agentId, agentId), eq(knowledgeBases.endUserId, scope.endUserId))
+      : undefined,
+  )
+}
+
+export async function resolveAgentKbIds(agentId: string, scope: KnowledgeScope = {}): Promise<string[]> {
   const [agent] = await db
     .select({ orgId: agents.orgId })
     .from(agents)
@@ -32,7 +43,7 @@ export async function resolveAgentKbIds(agentId: string): Promise<string[]> {
     .where(
       and(
         eq(knowledgeBases.orgId, agent.orgId),
-        or(eq(knowledgeBases.isDefault, false), eq(knowledgeBases.agentId, agentId)),
+        scopePredicate(agentId, scope),
       ),
     )
   return rows.map((r) => r.kbId)
@@ -46,8 +57,9 @@ export async function searchChunks(
   agentId: string,
   queryEmbedding: number[],
   k = 6,
+  scope: KnowledgeScope = {},
 ): Promise<RetrievedChunk[]> {
-  const kbIds = await resolveAgentKbIds(agentId)
+  const kbIds = await resolveAgentKbIds(agentId, scope)
   if (kbIds.length === 0) return []
 
   // CRITICAL: order by the raw cosine DISTANCE ascending (`embedding <=> query`).
@@ -75,7 +87,10 @@ export async function searchChunks(
       .from(chunks)
       .innerJoin(documents, eq(documents.id, chunks.documentId))
       .innerJoin(knowledgeBases, eq(knowledgeBases.id, chunks.knowledgeBaseId))
-      .where(and(inArray(chunks.knowledgeBaseId, kbIds), eq(documents.status, 'ready')))
+      .innerJoin(agents, and(eq(agents.id, agentId), eq(knowledgeBases.orgId, agents.orgId)))
+      // Recheck the current owner on the final query, not only the KB-ID lookup:
+      // customer identity merges may reassign a KB while retrieval is preparing.
+      .where(and(inArray(chunks.knowledgeBaseId, kbIds), eq(documents.status, 'ready'), scopePredicate(agentId, scope)))
       .orderBy(distance)
       .limit(k)
   })

@@ -1,3 +1,4 @@
+import { logError } from '../lib/log-error'
 import { randomUUID } from 'node:crypto'
 import { and, count, cosineDistance, desc, eq, isNull, lte, lt, ne, or, sql } from 'drizzle-orm'
 import { db } from '../db/client'
@@ -15,6 +16,8 @@ import {
 import { embed } from '../lib/embeddings'
 import { performIngest } from './ingest'
 import { env } from '../env'
+import { chunkText } from '../lib/chunk'
+import { assertStorageQuota, documentIndexedChars, lockOrganizationStorage } from './usage'
 
 // Votes are private review signals. Even matching answers from many users can
 // contain private information or coordinated misinformation. Only an operator's
@@ -125,6 +128,10 @@ export async function approveLearnedAnswer(
     throw new Error('reviewed question, answer and sharing confirmation are required')
   }
   return db.transaction(async (tx) => {
+    const [owner] = await tx.select({ orgId: learnedAnswers.orgId }).from(learnedAnswers)
+      .where(and(eq(learnedAnswers.id, learnedAnswerId), eq(learnedAnswers.agentId, agentId))).limit(1)
+    if (!owner) return 'noop'
+    await lockOrganizationStorage(owner.orgId, tx)
     const [candidate] = await tx.select().from(learnedAnswers)
       .where(and(eq(learnedAnswers.id, learnedAnswerId), eq(learnedAnswers.agentId, agentId)))
       .for('update')
@@ -134,14 +141,22 @@ export async function approveLearnedAnswer(
       .limit(1)
     if (!kb) throw new Error('agent has no default knowledge base')
     const name = `Learned: ${review.question.trim()}`.slice(0, 300)
+    const reviewedText = `Q: ${review.question.trim()}\nA: ${review.answer.trim()}`
+    let reservation = Math.max(reviewedText.length, chunkText(reviewedText).reduce((total, piece) => total + piece.length, 0))
     // Quarantined legacy documents can be reused; old chunks stay hidden while
     // status is processing and are atomically replaced by successful ingestion.
     let documentId = candidate.promotedDocumentId
     if (documentId) {
-      await tx.update(documents).set({ name, status: 'processing' }).where(eq(documents.id, documentId))
+      const [document] = await tx.select({ reservation: documents.storageChars }).from(documents)
+        .where(and(eq(documents.id, documentId), eq(documents.knowledgeBaseId, kb.id))).limit(1).for('update')
+      if (!document) throw new Error('publication document is missing or outside its agent knowledge base')
+      reservation = Math.max(reservation, document.reservation, await documentIndexedChars(documentId, tx))
+      await assertStorageQuota(candidate.orgId, reservation, tx, { excludeDocumentId: documentId })
+      await tx.update(documents).set({ name, status: 'processing', storageChars: reservation }).where(eq(documents.id, documentId))
     } else {
+      await assertStorageQuota(candidate.orgId, reservation, tx)
       const [document] = await tx.insert(documents).values({
-        knowledgeBaseId: kb.id, name, source: 'learned', status: 'processing',
+        knowledgeBaseId: kb.id, name, source: 'learned', status: 'processing', storageChars: reservation,
       }).returning({ id: documents.id })
       documentId = document!.id
     }
@@ -204,7 +219,7 @@ export async function processPendingLearnedPromotions(now = new Date(), shouldSt
     } catch (err) {
       // Provider errors can include request text or credentials; persist a safe
       // operational message while retaining the durable content for a retry.
-      console.error('[learning] publication failed for candidate', claimed.id, err instanceof Error ? err.name : 'Error')
+      logError('learning.publication_failed', err, { resourceId: claimed.id })
       const retryDelay = Math.min(60 * 60_000, 1000 * 2 ** Math.min(claimed.publicationAttempts, 12))
       await db.update(learnedAnswers).set({
         publicationError: 'Publication failed. The reviewed content is saved and will be retried.',
@@ -223,7 +238,7 @@ export function startLearningPublisher(): void {
   const tick = () => {
     if (publisherRun) return
     publisherRun = processPendingLearnedPromotions(new Date(), () => !publisherTimer)
-      .catch((err) => console.error('[learning] publication recovery scan failed', err))
+      .catch((err) => logError('learning.publication_poll_failed', err))
       .finally(() => { publisherRun = undefined })
   }
   publisherTimer = setInterval(tick, 15_000)

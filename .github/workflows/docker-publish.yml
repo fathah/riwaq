@@ -9,15 +9,23 @@ permissions:
   packages: write
 
 concurrency:
-  group: publish-rewaq-${{ github.ref }}
+  group: publish-riwaq-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  API_IMAGE_NAME: ghcr.io/fathah/rewaq
-  WEB_IMAGE_NAME: ghcr.io/fathah/rewaq-web
+  API_IMAGE_NAME: ghcr.io/fathah/riwaq
+  WEB_IMAGE_NAME: ghcr.io/fathah/riwaq-web
 
 jobs:
+  checks:
+    # Reuse the complete test/build/audit gate against this exact release commit.
+    # Publication must not depend on a separate main/PR run or branch protection.
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+
   publish:
+    needs: checks
     runs-on: ubuntu-latest
 
     steps:
@@ -56,8 +64,8 @@ jobs:
           push: true
           tags: ${{ steps.api-meta.outputs.tags }}
           labels: ${{ steps.api-meta.outputs.labels }}
-          cache-from: type=gha,scope=rewaq-api
-          cache-to: type=gha,mode=max,scope=rewaq-api
+          cache-from: type=gha,scope=riwaq-api
+          cache-to: type=gha,mode=max,scope=riwaq-api
 
       - name: Generate web image metadata
         id: web-meta
@@ -78,5 +86,5 @@ jobs:
           push: true
           tags: ${{ steps.web-meta.outputs.tags }}
           labels: ${{ steps.web-meta.outputs.labels }}
-          cache-from: type=gha,scope=rewaq-web
-          cache-to: type=gha,mode=max,scope=rewaq-web
+          cache-from: type=gha,scope=riwaq-web
+          cache-to: type=gha,mode=max,scope=riwaq-web

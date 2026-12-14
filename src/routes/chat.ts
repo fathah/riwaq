@@ -1,3 +1,4 @@
+import { logError } from '../lib/log-error'
 import { Hono } from 'hono'
 import { streamSSE } from 'hono/streaming'
 import { z } from 'zod'
@@ -44,11 +45,14 @@ chatRoute.post('/agents/:id/chat', async (c) => {
   if (!endUserId) return c.json({ error: 'endUserId is required' }, 400)
 
   const format = parseFormat(c.req.query('format'))
+  const requestKey = c.req.header('idempotency-key')?.trim()
+  if (requestKey && requestKey.length > 200) return c.json({error:'Idempotency-Key is too long'},400)
   const input = {
     agent,
     endUserId,
     message: parsed.data.message,
     timezone: parsed.data.timezone,
+    ...(requestKey ? {requestKey:`http:${requestKey}`} : {}),
     ...(parsed.data.conversationId ? { conversationId: parsed.data.conversationId } : {}),
   }
 
@@ -59,7 +63,7 @@ chatRoute.post('/agents/:id/chat', async (c) => {
   try {
     prepared = await prepareChatTurn(input)
   } catch (err) {
-    if (err instanceof ChatError) return c.json({ error: err.message }, err.status as 400 | 403 | 404 | 429)
+    if (err instanceof ChatError) return c.json({ error: err.message }, err.status as 400 | 403 | 404 | 409 | 429)
     if (err instanceof InvalidProviderApiKeyError) return c.json({ error: err.message }, 400)
     throw err
   }
@@ -84,7 +88,8 @@ chatRoute.post('/agents/:id/chat', async (c) => {
     const result = await runPrepared(prepared, { signal: c.req.raw.signal })
     return c.json(serializeResult(result, format, agent.id) as object)
   } catch (err) {
-    console.error('[chat] model request failed', err)
+    if ((err as {status?:number}).status === 409) return c.json({error:'Idempotency key conflicts with an active or different request'},409)
+    logError('chat.model_failed', err, { requestId: c.get('requestId'), resourceId: agent.id })
     return c.json({ error: 'Model request failed. Check the active organization’s LLM and embedding settings.' }, 502)
   }
 })

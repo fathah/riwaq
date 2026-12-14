@@ -1,6 +1,6 @@
 import { and, desc, eq, isNull, notInArray, or, sql, cosineDistance } from 'drizzle-orm'
 import { db } from '../db/client'
-import { memories, memoryState } from '../db/schema'
+import { conversations, memories, memoryState, messages } from '../db/schema'
 import { embed, embedOne } from '../lib/embeddings'
 import { complete, type LlmConfig, type Usage } from '../lib/llm'
 import { env } from '../env'
@@ -22,6 +22,9 @@ const publicMemorySelection = {
   fact: memories.fact,
   updatedAt: memories.updatedAt,
 }
+
+// An explicit edit supersedes any automatic source attached to the previous text.
+const explicitEdit = { sourceCreatedAt: null, sourceMessageId: null, updatedAt: sql`now()` }
 
 /** Operator-facing memory management. Embeddings are intentionally never part
  * of the returned shape. Ownership is established by the route's agent guard. */
@@ -120,7 +123,7 @@ export async function applyUserMemoryOperation(input: UserMemoryOperation): Prom
       const [existing] = await tx.select(publicMemorySelection).from(memories)
         .where(and(owner, eq(memories.fact, fact!))).limit(1)
       if (existing) {
-        const [updated] = await tx.update(memories).set({ updatedAt: new Date() })
+        const [updated] = await tx.update(memories).set(explicitEdit)
           .where(eq(memories.id, existing.id)).returning(publicMemorySelection)
         result = updated!
       } else {
@@ -129,7 +132,7 @@ export async function applyUserMemoryOperation(input: UserMemoryOperation): Prom
         result = created!
       }
     } else if (input.kind === 'update') {
-      const [updated] = await tx.update(memories).set({ fact: fact!, embedding: embedding!, updatedAt: new Date() })
+      const [updated] = await tx.update(memories).set({ fact: fact!, embedding: embedding!, ...explicitEdit })
         .where(and(owner, eq(memories.id, input.memoryId!))).returning(publicMemorySelection)
       if (!updated) throw new Error('Memory not found for this user')
       result = updated
@@ -172,7 +175,7 @@ export async function updateMemory(agentId: string, memoryId: string, fact: stri
   const embedding = await embedOne(fact, 'document')
   return db.transaction(async (tx) => {
     if (prior.endUserId !== null) await lockMemoryRevision(tx, agentId, prior.endUserId)
-    const [updated] = await tx.update(memories).set({ fact, embedding, updatedAt: new Date() })
+    const [updated] = await tx.update(memories).set({ fact, embedding, ...explicitEdit })
       .where(and(eq(memories.id, memoryId), eq(memories.agentId, agentId),
         prior.endUserId === null ? isNull(memories.endUserId) : eq(memories.endUserId, prior.endUserId)))
       .returning(publicMemorySelection)
@@ -232,10 +235,22 @@ export async function recallMemories(
   return rows.map((r) => r.fact)
 }
 
-/**
- * Extract durable facts from one turn (cheap Haiku call) and upsert them.
- * Near-duplicates are skipped/refreshed so memory doesn't balloon.
- */
+type MemorySource = { id: string; createdAt: string }
+
+/** Retain PostgreSQL microseconds. A JS Date loses ordering within a millisecond. */
+async function readMemorySource(agentId: string, endUserId: string, sourceTurnId: string) {
+  const [source] = await db.select({
+    id: messages.id, createdAt: sql<string>`${messages.createdAt}::text`,
+    content: messages.content, extracted: messages.memoryExtracted,
+  }).from(messages).innerJoin(conversations, eq(messages.conversationId, conversations.id))
+    .where(and(eq(messages.id, sourceTurnId), eq(messages.role, 'user'), eq(messages.completed, true),
+      eq(conversations.agentId, agentId), eq(conversations.endUserId, endUserId), eq(conversations.visibility, 'private')))
+  if (!source) throw new Error('Memory source turn not found in this user scope')
+  return source
+}
+
+/** Extract durable facts from one turn. Queued work always supplies the user
+ * message ID so retries use the original statement and order, even across chats. */
 export async function extractAndStoreMemories(opts: {
   agentId: string
   endUserId: string
@@ -243,31 +258,44 @@ export async function extractAndStoreMemories(opts: {
   assistantMessage: string
   llm: LlmConfig
   expectedRevision?: number
+  sourceTurnId?: string
+  onUsage?: (usage: Usage) => void
 }): Promise<Usage> {
   const revision = opts.expectedRevision ?? await getMemoryRevision(opts.agentId, opts.endUserId)
   if (revision !== await getMemoryRevision(opts.agentId, opts.endUserId)) return { inputTokens: 0, outputTokens: 0 }
+  const source = opts.sourceTurnId ? await readMemorySource(opts.agentId, opts.endUserId, opts.sourceTurnId) : undefined
+  if (source?.extracted) return { inputTokens: 0, outputTokens: 0 }
   const res = await complete({
     config: opts.llm,
     system: MEMORY_EXTRACT_SYSTEM,
-    messages: [{ role: 'user', content: memoryExtractUser(opts.userMessage, opts.assistantMessage) }],
+    messages: [{ role: 'user', content: memoryExtractUser(source?.content ?? opts.userMessage, opts.assistantMessage) }],
     maxTokens: 300,
   })
 
+  // Failed parses and embedding failures also consume provider tokens.
+  const usage = { inputTokens: res.inputTokens, outputTokens: res.outputTokens }
+  opts.onUsage?.(usage)
+  if (res.finishReason !== 'stop' || res.toolCalls?.length) throw new Error('Incomplete memory extraction response')
   const facts = parseFacts(res.text)
-  if (facts.length === 0) return { inputTokens: res.inputTokens, outputTokens: res.outputTokens }
-
-  const vectors = await embed(facts, 'document')
+  const vectors = facts.length ? await embed(facts, 'document') : []
   await db.transaction(async (tx) => {
     if (await lockMemoryRevision(tx, opts.agentId, opts.endUserId) !== revision) return
-    for (let i = 0; i < facts.length; i++) {
-      await upsertMemory(tx, opts.agentId, opts.endUserId, facts[i]!, vectors[i]!)
+    if (source) {
+      const claimed = await tx.update(messages).set({ memoryExtracted: true })
+        .where(and(eq(messages.id, source.id), eq(messages.memoryExtracted, false))).returning({ id: messages.id })
+      if (!claimed.length) return
     }
-    await pruneWithin(tx, opts.agentId, opts.endUserId)
+    for (let i = 0; i < facts.length; i++) {
+      await upsertMemory(tx, opts.agentId, opts.endUserId, facts[i]!, vectors[i]!, source)
+    }
+    if (facts.length) await pruneWithin(tx, opts.agentId, opts.endUserId)
   })
-  return { inputTokens: res.inputTokens, outputTokens: res.outputTokens }
+  return usage
 }
 
-async function upsertMemory(tx: MemoryTransaction, agentId: string, endUserId: string, fact: string, embedding: number[]): Promise<void> {
+const factTime = sql`coalesce(${memories.sourceCreatedAt}, ${memories.updatedAt})`
+
+async function upsertMemory(tx: MemoryTransaction, agentId: string, endUserId: string, fact: string, embedding: number[], source?: MemorySource): Promise<void> {
   const distance = cosineDistance(memories.embedding, embedding)
   const similarity = sql<number>`1 - (${distance})`
   // Deduplicate only against THIS user's own facts. Scoping by agent alone would
@@ -277,17 +305,21 @@ async function upsertMemory(tx: MemoryTransaction, agentId: string, endUserId: s
     .select({ id: memories.id, similarity })
     .from(memories)
     .where(and(eq(memories.agentId, agentId), eq(memories.endUserId, endUserId)))
-    .orderBy(distance)
+    // Exact search over one user's bounded set. A filtered approximate search
+    // can miss the matching fact and bypass its ordering check by inserting.
+    .orderBy(sql`(${distance}) + 0`, memories.id)
     .limit(1)
 
+  const provenance = source ? { sourceCreatedAt: source.createdAt, sourceMessageId: source.id } : explicitEdit
   if (nearest && nearest.similarity >= DEDUP_SIMILARITY) {
-    // Near-identical to an existing fact: the NEW phrasing wins (latest-writer
-    // supersede), so a refreshed fact like "upgraded to Pro" replaces the stale
-    // "on the Free plan" instead of the old text living forever.
-    await tx.update(memories).set({ fact, embedding, updatedAt: new Date() }).where(eq(memories.id, nearest.id))
+    // Compare the user's original turn, not worker completion time. A stale
+    // match is skipped without suppressing unrelated facts in the same turn.
+    const newer = source ? sql`(${factTime}, ${memories.sourceMessageId}) < (${source.createdAt}::timestamptz, ${source.id}::uuid)` : undefined
+    await tx.update(memories).set({ fact, embedding, updatedAt: sql`now()`, ...provenance })
+      .where(and(eq(memories.id, nearest.id), newer))
     return
   }
-  await tx.insert(memories).values({ agentId, endUserId, fact, embedding })
+  await tx.insert(memories).values({ agentId, endUserId, fact, embedding, ...provenance })
 }
 
 /** Bound memory growth: keep only the most-recently-updated facts per user. */
@@ -300,20 +332,17 @@ export async function pruneMemories(agentId: string, endUserId: string): Promise
 async function pruneWithin(tx: MemoryTransaction, agentId: string, endUserId: string): Promise<void> {
   const keep = tx.select({ id: memories.id }).from(memories)
     .where(and(eq(memories.agentId, agentId), eq(memories.endUserId, endUserId)))
-    .orderBy(desc(memories.updatedAt), desc(memories.id)).limit(env.MEMORY_MAX_PER_USER)
+    .orderBy(desc(factTime), desc(memories.sourceMessageId), desc(memories.id)).limit(env.MEMORY_MAX_PER_USER)
   await tx.delete(memories).where(and(eq(memories.agentId, agentId), eq(memories.endUserId, endUserId), notInArray(memories.id, keep)))
 }
 
 function parseFacts(text: string): string[] {
-  // The model is told to return a JSON array; be defensive about stray prose.
-  const start = text.indexOf('[')
-  const end = text.lastIndexOf(']')
-  if (start === -1 || end === -1 || end < start) return []
-  try {
-    const arr = JSON.parse(text.slice(start, end + 1))
-    if (!Array.isArray(arr)) return []
-    return arr.filter((x): x is string => typeof x === 'string' && x.trim().length > 0).map((s) => s.trim())
-  } catch {
-    return []
+  // Only a valid empty array means there is nothing to remember. Never put
+  // provider output (which may contain private facts) in the error.
+  let value: unknown
+  try { value = JSON.parse(text) } catch { throw new Error('Invalid memory extraction JSON') }
+  if (!Array.isArray(value) || !value.every(fact => typeof fact === 'string' && fact.trim().length > 0)) {
+    throw new Error('Invalid memory extraction facts')
   }
+  return value.map(fact => fact.trim())
 }

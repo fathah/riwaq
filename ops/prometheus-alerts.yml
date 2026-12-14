@@ -1,0 +1,70 @@
+groups:
+  - name: riwaq-availability
+    rules:
+      - alert: RiwaqMetricsUnavailable
+        expr: up{job="riwaq"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Riwaq metrics cannot be scraped
+          description: Check API readiness, connectivity and the mounted admin-token secret for {{ $labels.instance }}.
+      - alert: RiwaqReadinessFailed
+        expr: probe_success{job="riwaq-readiness"} == 0 or up{job="riwaq-readiness"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: Riwaq readiness probe failed
+          description: Check API, PostgreSQL, Redis and the private blackbox exporter for {{ $labels.instance }}.
+      - alert: RiwaqHighRequestErrorRate
+        expr: sum(rate(riwaq_http_errors_total{job="riwaq"}[5m])) / clamp_min(sum(rate(riwaq_http_requests_total{job="riwaq"}[5m])), 0.001) > 0.02 and sum(increase(riwaq_http_requests_total{job="riwaq"}[5m])) >= 20
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Riwaq request error rate exceeds 2 percent
+          description: Server errors and stream failures exceed the threshold with at least 20 requests in five minutes. Inspect structured logs using server-generated request IDs.
+      - alert: RiwaqSlowRequests
+        expr: histogram_quantile(0.95, sum by (le) (rate(riwaq_http_request_duration_seconds_bucket{job="riwaq"}[5m]))) > 8 and sum(increase(riwaq_http_request_duration_seconds_count{job="riwaq"}[5m])) >= 20
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: Riwaq request p95 exceeds eight seconds
+          description: This measures all HTTP requests including full SSE lifetime, rather than chat-only model latency. Tune the threshold to your measured workload.
+
+  - name: riwaq-durable-work
+    rules:
+      - alert: RiwaqFailedJobs
+        expr: max({job="riwaq",__name__=~"riwaq_queue_(ingestion_outbox_failed|learning_outbox_failed|ingest_failed|learn_failed|channel_failed)"}) > 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: Riwaq background work needs recovery
+          description: Inspect ingestion jobs, learning jobs and channel events through organization-scoped operator endpoints. Fix the underlying cause before retrying exhausted work.
+      - alert: RiwaqOutboxBacklog
+        expr: max({job="riwaq",__name__=~"riwaq_queue_(ingestion_outbox_pending|learning_outbox_pending)"}) > 1000
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Riwaq durable outbox backlog exceeds 1000 jobs
+          description: Check worker health and provider latency. Adjust this count threshold for the measured throughput of the deployment.
+      - alert: RiwaqQueueMetricsFailure
+        expr: riwaq_queue_scrape_error{job="riwaq"} == 1
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: Riwaq cannot inspect its Redis queues
+          description: Check Redis connectivity even if the API process is still serving requests.
+      - alert: RiwaqScheduledWorkflowFailed
+        expr: max(riwaq_queue_schedules_failed{job="riwaq"}) > 0
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: Riwaq scheduled workflow needs recovery
+          description: Inspect organization-scoped schedule runs, resolve API or delivery failures, and use the schedule retry endpoint after correcting the cause.

@@ -1,22 +1,37 @@
-import { and, eq, lt } from 'drizzle-orm'
+import { logError } from '../lib/log-error'
+import { and, eq, isNotNull, lt, notInArray } from 'drizzle-orm'
 import { db } from '../db/client'
-import { chunks, documents, learnedAnswers } from '../db/schema'
+import { chunks, documents, knowledgeBases, learnedAnswers } from '../db/schema'
 import { chunkText } from '../lib/chunk'
 import { embed } from '../lib/embeddings'
+import { ingestionJobs } from '../db/ingestion-schema'
+import { assertStorageQuota, lockOrganizationStorage } from './usage'
 
 type IngestTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+
+export class EmptyDocumentError extends Error {
+  constructor() {
+    super('No searchable text found. Paste text or upload a text document. For scanned PDFs, run OCR first.')
+  }
+}
+
+export function searchableChunks(text: string): string[] {
+  const pieces = chunkText(text)
+  if (!pieces.length) throw new EmptyDocumentError()
+  return pieces
+}
 
 /** Old durable queue entries may still contain an unreviewed conversation answer.
  * Never let a replay re-enable quarantined knowledge or overwrite reviewed text.
  * The second check runs under row locks in the chunk-write transaction. */
 async function assertIngestAllowed(
   connection: typeof db | IngestTransaction, documentId: string, knowledgeBaseId: string, text: string, lock = false,
-): Promise<void> {
-  const documentQuery = connection.select({ source: documents.source, kbId: documents.knowledgeBaseId })
+) {
+  const documentQuery = connection.select({ source: documents.source, kbId: documents.knowledgeBaseId, storageChars: documents.storageChars })
     .from(documents).where(eq(documents.id, documentId)).limit(1)
   const [document] = await (lock ? documentQuery.for('update') : documentQuery)
   if (!document || document.kbId !== knowledgeBaseId) throw new Error('ingest document is missing or belongs to another knowledge base')
-  if (document.source !== 'learned') return
+  if (document.source !== 'learned') return document
   const candidateQuery = connection.select({
     status: learnedAnswers.status, reviewedAt: learnedAnswers.reviewedAt,
     question: learnedAnswers.publishedQuestion, answer: learnedAnswers.publishedAnswer,
@@ -26,6 +41,7 @@ async function assertIngestAllowed(
       !candidate.question || !candidate.answer || text !== `Q: ${candidate.question}\nA: ${candidate.answer}`) {
     throw new Error('learned document ingestion requires the exact reviewed publication')
   }
+  return document
 }
 
 /**
@@ -37,27 +53,38 @@ async function assertIngestAllowed(
  */
 export async function performIngest(documentId: string, knowledgeBaseId: string, text: string): Promise<void> {
   await assertIngestAllowed(db, documentId, knowledgeBaseId, text)
-  const pieces = chunkText(text)
+  const [owner] = await db.select({ orgId: knowledgeBases.orgId }).from(knowledgeBases).where(eq(knowledgeBases.id, knowledgeBaseId)).limit(1)
+  if (!owner) throw new Error('ingest knowledge base no longer exists')
+  const pieces = searchableChunks(text)
+  const indexed = pieces.reduce((total, piece) => total + piece.length, 0)
 
   // Embedding is the slow, external step — do it BEFORE opening the transaction so
   // we don't hold a DB transaction open across a network round-trip.
-  const vectors = pieces.length > 0 ? await embed(pieces, 'document') : []
+  const vectors = await embed(pieces, 'document')
 
   await db.transaction(async (tx) => {
-    await assertIngestAllowed(tx, documentId, knowledgeBaseId, text, true)
+    await lockOrganizationStorage(owner.orgId, tx)
+    const [currentKb] = await tx.select({ id: knowledgeBases.id }).from(knowledgeBases)
+      .where(and(eq(knowledgeBases.id, knowledgeBaseId), eq(knowledgeBases.orgId, owner.orgId))).limit(1)
+    if (!currentKb) throw new Error('ingest knowledge base ownership changed')
+    const document = await assertIngestAllowed(tx, documentId, knowledgeBaseId, text, true)
+    const [pendingSource] = await tx.select({ id: ingestionJobs.documentId }).from(ingestionJobs)
+      .where(and(eq(ingestionJobs.documentId, documentId), isNotNull(ingestionJobs.sourceText))).limit(1)
+    // Source and old index coexist until the outbox commit clears recovery text.
+    // The cleanup transaction later releases any excess source reservation.
+    const reservation = pendingSource ? Math.max(document.storageChars, indexed) : indexed
+    await assertStorageQuota(owner.orgId, reservation, tx, { excludeDocumentId: documentId })
     await tx.delete(chunks).where(eq(chunks.documentId, documentId))
-    if (pieces.length > 0) {
-      await tx.insert(chunks).values(
-        pieces.map((content, i) => ({
-          documentId,
-          knowledgeBaseId,
-          content,
-          embedding: vectors[i]!,
-          metadata: { index: i },
-        })),
-      )
-    }
-    await tx.update(documents).set({ status: 'ready' }).where(eq(documents.id, documentId))
+    await tx.insert(chunks).values(
+      pieces.map((content, i) => ({
+        documentId,
+        knowledgeBaseId,
+        content,
+        embedding: vectors[i]!,
+        metadata: { index: i },
+      })),
+    )
+    await tx.update(documents).set({ status: 'ready', storageChars: reservation }).where(eq(documents.id, documentId))
   })
   console.log(`[ingest] document ${documentId}: ${pieces.length} chunks ready`)
 }
@@ -77,23 +104,23 @@ export async function ingestText(documentId: string, knowledgeBaseId: string, te
   try {
     await performIngest(documentId, knowledgeBaseId, text)
   } catch (err) {
-    console.error(`[ingest] document ${documentId} failed`, err)
+    logError('ingestion.index_failed', err, { resourceId: documentId })
     await markIngestFailed(documentId)
   }
 }
 
 /**
  * Recovery scan: mark documents stuck in `processing` past a cutoff as `error`.
- * A crash/restart drops in-process ingestion promises; without this those rows
- * would sit "processing" forever. Runs at boot. (A durable queue is the real
- * fix; this bounds the damage until then.)
+ * Legacy jobs without a PostgreSQL outbox cannot recover source after queue loss.
+ * Outbox-backed documents retain their state for the leased ingestion worker.
  */
 export async function recoverStuckIngestions(olderThanMinutes = 15): Promise<number> {
   const cutoff = new Date(Date.now() - olderThanMinutes * 60_000)
   const recovered = await db
     .update(documents)
     .set({ status: 'error' })
-    .where(and(eq(documents.status, 'processing'), lt(documents.createdAt, cutoff)))
+    .where(and(eq(documents.status, 'processing'), lt(documents.createdAt, cutoff),
+      notInArray(documents.id, db.select({ id: ingestionJobs.documentId }).from(ingestionJobs))))
     .returning({ id: documents.id })
   if (recovered.length > 0) console.log(`[ingest] recovered ${recovered.length} stuck document(s) → error`)
   return recovered.length

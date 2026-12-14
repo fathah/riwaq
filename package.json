@@ -8,6 +8,7 @@
     "dev": "tsx watch src/index.ts",
     "start": "tsx src/index.ts",
     "migrate": "tsx src/db/migrate.ts",
+    "secrets:rotate": "tsx scripts/rotate-secrets.ts",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
@@ -15,17 +16,18 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.39.0",
-    "@hono/node-server": "^1.13.7",
-    "@huggingface/transformers": "^3.3.3",
+    "@hono/node-server": "^2.1.9",
+    "@huggingface/transformers": "^4.3.2",
     "bullmq": "^5.79.2",
     "drizzle-orm": "^0.45.2",
     "hono": "^4.6.14",
     "ioredis": "^5.11.1",
-    "openai": "^4.77.0",
+    "openai": "^7.60.0",
     "pdf-parse": "^1.1.1",
     "postgres": "^3.4.5",
     "tsx": "^4.19.2",
-    "zod": "^3.24.1"
+    "undici": "^7.30.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",

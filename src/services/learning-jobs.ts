@@ -1,3 +1,4 @@
+import { logError } from '../lib/log-error'
 import { sql } from '../db/client'
 import { randomUUID } from 'node:crypto'
 import { processLearn, type LearnPayload } from './learn'
@@ -15,16 +16,19 @@ export async function processPendingLearningJob(): Promise<void> {
     WHERE message_id = (
       SELECT job.message_id FROM learning_jobs job
       JOIN messages message ON message.id = job.message_id
+      LEFT JOIN messages source ON source.id = message.reply_to_message_id
       WHERE job.completed_at IS NULL AND job.attempts < 5
         AND job.next_attempt_at <= now() AND (job.leased_until IS NULL OR job.leased_until < now())
         AND NOT EXISTS (
           SELECT 1 FROM learning_jobs earlier JOIN messages old ON old.id = earlier.message_id
+          LEFT JOIN messages prior ON prior.id = old.reply_to_message_id
           WHERE earlier.completed_at IS NULL AND (earlier.attempts < 5 OR earlier.leased_until > now())
             AND earlier.payload->>'agentId' = job.payload->>'agentId'
             AND earlier.payload->>'endUserId' = job.payload->>'endUserId'
-            AND (old.created_at, old.id) < (message.created_at, message.id)
+            AND (coalesce(prior.created_at, old.created_at), coalesce(prior.id, old.id))
+              < (coalesce(source.created_at, message.created_at), coalesce(source.id, message.id))
         )
-      ORDER BY message.created_at, message.id
+      ORDER BY coalesce(source.created_at, message.created_at), coalesce(source.id, message.id)
       LIMIT 1 FOR UPDATE OF job SKIP LOCKED
     )
     RETURNING message_id, payload, attempts
@@ -40,7 +44,7 @@ export async function processPendingLearningJob(): Promise<void> {
     await sql`UPDATE learning_jobs SET completed_at = now(), leased_until = NULL, lease_token = NULL, last_error = NULL WHERE message_id = ${job.message_id} AND lease_token = ${token}`
   } catch (error) {
     // Payloads/credentials are not logged. Attempts remain visible to metrics.
-    console.error('[learning-jobs] background turn failed', job.message_id)
+    logError('learning.job_failed', error, { resourceId: job.message_id })
     await sql`UPDATE learning_jobs SET leased_until = NULL, lease_token = NULL, next_attempt_at = now() + ${2 ** job.attempts} * interval '1 minute', last_error = 'Background learning failed; inspect provider configuration and worker logs.' WHERE message_id = ${job.message_id} AND lease_token = ${token}`
   } finally { clearInterval(renewal) }
 }
@@ -55,7 +59,7 @@ export function startLearningJobs(): void {
   if (timer) return
   const tick = () => {
     if (active) return
-    active = processPendingLearningJob().catch(error => console.error('[learning-jobs] poll failed', error)).finally(() => { active = undefined })
+    active = processPendingLearningJob().catch(error => logError('learning.poll_failed', error)).finally(() => { active = undefined })
   }
   timer = setInterval(tick, 2000)
   timer.unref()

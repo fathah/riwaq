@@ -39,6 +39,7 @@ function toNative(r: ChatResult): NativeBody {
     finishReason: r.finishReason,
     actions: r.actions,
     usageEstimated: r.usageEstimated,
+    routing: r.routing ?? null,
   }
 }
 
@@ -57,7 +58,7 @@ function toOpenAICompletion(r: ChatResult, requestedModel: string) {
       total_tokens: r.usage.inputTokens + r.usage.outputTokens,
     },
     // Non-standard extension; OpenAI clients ignore unknown keys.
-    riwaq: { conversationId: r.conversationId, messageId: r.messageId, citations: r.citations, actions: r.actions, usageEstimated: r.usageEstimated },
+    riwaq: { conversationId: r.conversationId, messageId: r.messageId, citations: r.citations, actions: r.actions, usageEstimated: r.usageEstimated, routing: r.routing ?? null },
   }
 }
 
@@ -94,6 +95,7 @@ export function createStreamSerializer(
                   citations: ev.result.citations,
                   actions: ev.result.actions,
                   usageEstimated: ev.result.usageEstimated,
+                  routing: ev.result.routing ?? null,
                   usage: ev.result.usage,
                   finishReason: ev.result.finishReason,
                 }),
@@ -131,7 +133,7 @@ export function createStreamSerializer(
                       },
                     }
                   : {}),
-                riwaq: { conversationId: ev.result.conversationId, messageId: ev.result.messageId, citations: ev.result.citations, actions: ev.result.actions, usageEstimated: ev.result.usageEstimated },
+                riwaq: { conversationId: ev.result.conversationId, messageId: ev.result.messageId, citations: ev.result.citations, actions: ev.result.actions, usageEstimated: ev.result.usageEstimated, routing:ev.result.routing??null },
               }),
             },
             { data: '[DONE]' },

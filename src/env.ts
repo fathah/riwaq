@@ -22,7 +22,10 @@ const schema = z.object({
   // --- Embeddings (pluggable, with an offline fallback) ---
   // Provider: 'voyage' | 'openai' (any /v1/embeddings server) | 'local' (in-process,
   // offline, no key). If unset: 'voyage' when EMBEDDINGS_API_KEY is set, else 'local'.
-  EMBEDDINGS_PROVIDER: z.enum(['voyage', 'openai', 'local']).optional(),
+  EMBEDDINGS_PROVIDER: z.preprocess(
+    value => value === '' ? undefined : value,
+    z.enum(['voyage', 'openai', 'local']).optional(),
+  ),
   EMBEDDINGS_API_KEY: z.string().default(''),
   EMBEDDINGS_BASE_URL: z.string().url().default('https://api.openai.com/v1'), // for 'openai'
   EMBEDDINGS_MODEL: z.string().default(''), // empty → provider's default model
@@ -122,6 +125,18 @@ const schema = z.object({
   MEMORY_MAX_PER_USER: z.coerce.number().int().positive().default(500),
   AGENT_TOOLS_ENABLED: z.enum(['0', '1', 'true', 'false']).default('1').transform(v => v === '1' || v === 'true'),
   AGENT_MAX_TOOL_ROUNDS: z.coerce.number().int().min(1).max(8).default(4),
+  API_TOOL_ALLOWED_HOSTS: z.string().default('').transform(s => s.split(',').map(h => h.trim().toLowerCase()).filter(Boolean)),
+  API_TOOL_TIMEOUT_MS: z.coerce.number().int().min(100).max(30000).default(10000),
+  API_TOOL_MAX_RESPONSE_BYTES: z.coerce.number().int().min(1024).max(1048576).default(65536),
+  AGENT_ROUTING_ENABLED: z.enum(['0', '1', 'true', 'false']).default('1').transform(v => v === '1' || v === 'true'),
+  AGENT_ROUTER_MODEL: z.string().default(''),
+  SCHEDULE_SCHEDULER_ENABLED: z.enum(['0', '1', 'true', 'false']).default('1').transform(v => v === '1' || v === 'true'),
+  SCHEDULE_POLL_INTERVAL_MS: z.coerce.number().int().positive().default(15000),
+  SCHEDULE_BATCH: z.coerce.number().int().min(1).max(100).default(10),
+  SCHEDULE_CLAIM_LEASE_MS: z.coerce.number().int().min(1000).default(300000),
+  SCHEDULE_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(20).default(5),
+  SCHEDULE_MAX_PER_USER: z.coerce.number().int().positive().default(100),
+  SCHEDULE_MIN_INTERVAL_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
 
   // --- Self-learning ---
   // An up-voted question this cosine-similar to an existing learned-answer
@@ -200,8 +215,12 @@ const schema = z.object({
   if (value.NODE_ENV === 'production' && !value.ADMIN_TOKEN) {
     ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ADMIN_TOKEN'], message: 'is required in production' })
   }
+  if (value.NODE_ENV === 'production' && value.ALLOW_INSECURE_LLM_URLS) {
+    ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['ALLOW_INSECURE_LLM_URLS'], message: 'must be disabled in production' })
+  }
 })
 
-export const env = schema.parse(process.env)
+export const envSchema = schema
+export const env = envSchema.parse(process.env)
 
 export const isProd = env.NODE_ENV === 'production'

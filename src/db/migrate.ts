@@ -1,3 +1,4 @@
+import { logError } from '../lib/log-error'
 import { readdir, readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import { dirname, join } from 'node:path'
@@ -18,8 +19,8 @@ const MIGRATION_LOCK_KEY = 40_719_2026 // arbitrary but fixed
  * than one private KB. Refuse ambiguous data instead of letting UPDATE ... FROM
  * choose an arbitrary owner or fail later with a less useful unique violation.
  */
-export async function assertLegacyPrivateKbOwnershipIsUnambiguous() {
-  const ambiguousKbs = await sql<{ id: string; link_count: number }[]>`
+export async function assertLegacyPrivateKbOwnershipIsUnambiguous(connection: typeof sql = sql) {
+  const ambiguousKbs = await connection<{ id: string; link_count: number }[]>`
     SELECT kb.id, count(akb.agent_id)::int AS link_count
     FROM knowledge_bases kb
     LEFT JOIN agent_knowledge_bases akb ON akb.knowledge_base_id = kb.id
@@ -28,7 +29,7 @@ export async function assertLegacyPrivateKbOwnershipIsUnambiguous() {
     HAVING count(akb.agent_id) <> 1
     LIMIT 10
   `
-  const ambiguousAgents = await sql<{ agent_id: string; kb_count: number }[]>`
+  const ambiguousAgents = await connection<{ agent_id: string; kb_count: number }[]>`
     SELECT akb.agent_id, count(DISTINCT kb.id)::int AS kb_count
     FROM agent_knowledge_bases akb
     JOIN knowledge_bases kb ON kb.id = akb.knowledge_base_id
@@ -54,10 +55,14 @@ export async function assertLegacyPrivateKbOwnershipIsUnambiguous() {
  * immutable; write a new forward migration instead of editing an old one.
  */
 export async function migrate() {
-  // Session-level advisory lock for the whole run (released in finally).
-  await sql`SELECT pg_advisory_lock(${MIGRATION_LOCK_KEY})`
+  // Session-level locks must stay on one physical connection. Pool queries can
+  // otherwise unlock a different session or lose ownership when an idle peer closes.
+  const connection = await sql.reserve()
+  let locked = false
   try {
-    await sql`
+    await connection`SELECT pg_advisory_lock(${MIGRATION_LOCK_KEY})`
+    locked = true
+    await connection`
       CREATE TABLE IF NOT EXISTS schema_migrations (
         filename   text PRIMARY KEY,
         checksum   text NOT NULL,
@@ -65,7 +70,7 @@ export async function migrate() {
       )
     `
 
-    const rows = await sql<{ filename: string; checksum: string }[]>`
+    const rows = await connection<{ filename: string; checksum: string }[]>`
       SELECT filename, checksum FROM schema_migrations
     `
     const applied = new Map(rows.map((r) => [r.filename, r.checksum]))
@@ -89,22 +94,33 @@ export async function migrate() {
       }
 
       if (file === '0003_kb_ownership.sql') {
-        await assertLegacyPrivateKbOwnershipIsUnambiguous()
+        await assertLegacyPrivateKbOwnershipIsUnambiguous(connection)
       }
 
       // Apply the whole file atomically, then record it in the same transaction.
       // DDL (e.g. a large index build) can legitimately run long, so the app-wide
       // statement_timeout is lifted for the migration transaction only.
-      await sql.begin(async (tx) => {
-        await tx.unsafe('SET LOCAL statement_timeout = 0')
-        await tx.unsafe(ddl)
-        await tx`INSERT INTO schema_migrations (filename, checksum) VALUES (${file}, ${checksum})`
-      })
+      // postgres.js reserved clients expose tagged queries/unsafe/release, but
+      // no runtime begin() method. Manage each transaction on the reserved session.
+      await connection.unsafe('BEGIN')
+      try {
+        await connection.unsafe('SET LOCAL statement_timeout = 0')
+        await connection.unsafe(ddl)
+        await connection`INSERT INTO schema_migrations (filename, checksum) VALUES (${file}, ${checksum})`
+        await connection.unsafe('COMMIT')
+      } catch (error) {
+        await connection.unsafe('ROLLBACK').catch(() => {})
+        throw error
+      }
       console.log(`[migrate] applied ${file}`)
     }
     console.log('[migrate] up to date')
   } finally {
-    await sql`SELECT pg_advisory_unlock(${MIGRATION_LOCK_KEY})`
+    try {
+      if (locked) await connection`SELECT pg_advisory_unlock(${MIGRATION_LOCK_KEY})`
+    } finally {
+      connection.release()
+    }
   }
 }
 
@@ -116,7 +132,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       return sql.end()
     })
     .catch((err) => {
-      console.error('[migrate] failed', err)
+      logError('migration.failed', err)
       process.exit(1)
     })
 }

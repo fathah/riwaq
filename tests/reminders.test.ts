@@ -10,7 +10,7 @@ const telegramSent: Array<{ chatId: string; text: string }> = []
 let extractionText = '[]'
 vi.mock('../src/lib/llm', async (orig) => ({
   ...await orig<typeof import('../src/lib/llm')>(),
-  complete: vi.fn(async () => ({ text: extractionText, inputTokens: 20, outputTokens: 10 })),
+  complete: vi.fn(async () => ({ text: extractionText, inputTokens: 20, outputTokens: 10, finishReason: 'stop' })),
 }))
 vi.mock('../src/lib/telegram', async (orig) => ({
   ...await orig<typeof import('../src/lib/telegram')>(),
@@ -33,9 +33,12 @@ const { app } = await import('../src/index')
 const { migrate } = await import('../src/db/migrate')
 const { db, sql } = await import('../src/db/client')
 const schema = await import('../src/db/schema')
-const { runReminderTick, parseReminderExtractions, createUserReminder, listUserReminders, cancelUserReminder, extractReminders } = await import('../src/services/reminders')
+const { runReminderTick, parseReminderExtractions, createReminder, createUserReminder, listUserReminders, cancelUserReminder, extractReminders } = await import('../src/services/reminders')
 const { nextReminderOccurrence, parseReminderDateTime } = await import('../src/lib/reminder-time')
 const { signWebhook } = await import('../src/lib/webhook')
+const { complete } = await import('../src/lib/llm')
+const { processLearn } = await import('../src/services/learn')
+const { env } = await import('../src/env')
 
 const { reminders, reminderDeliveries } = schema
 
@@ -54,6 +57,12 @@ async function makeOrgAgent(name: string) {
   const org = (await api('POST', '/organizations', 'test-admin-token', { name: `${name}-org` })).json
   const agent = (await api('POST', '/agents', org.apiKey, { name })).json
   return { orgId: org.id, key: org.apiKey, agentId: agent.agent.id }
+}
+
+async function extractionTurn(agentId: string, endUserId: string, content: string, createdAt: Date) {
+  const [conversation] = await db.insert(schema.conversations).values({ agentId, endUserId }).returning()
+  const [message] = await db.insert(schema.messages).values({ conversationId: conversation!.id, role: 'user', content, createdAt }).returning()
+  return message!
 }
 
 const future = () => new Date(Date.now() + 3600_000).toISOString()
@@ -429,9 +438,158 @@ describe('timezone and recurrence semantics', () => {
       { title: 'Take medication', dueAt: '2030-09-08T17:00:00Z' },
       { title: 'Take medication', dueAt: '2030-09-09T17:00:00Z' },
     ])
-    const opts = { ...scope, userMessage: 'Remind me today and tomorrow at 5pm', now: new Date('2030-09-08T10:00:00Z'), sourceTurnId: 'turn-1', llm: { provider: 'anthropic' as const, apiKey: 'test-key', model: 'test' } }
+    const userMessage = 'Remind me today and tomorrow at 5pm'
+    const turn = await extractionTurn(a.agentId, scope.endUserId, userMessage, new Date('2030-09-08T10:00:00Z'))
+    const opts = { ...scope, userMessage, sourceTurnId: turn.id, llm: { provider: 'anthropic' as const, apiKey: 'test-key', model: 'test' } }
     await extractReminders(opts)
     await extractReminders(opts)
     expect(await listUserReminders(scope)).toHaveLength(2)
+  })
+
+  it('keeps extraction slots idempotent when a retry changes model wording and dates', async () => {
+    const a = await makeOrgAgent('extraction-stable-slots')
+    const scope = { orgId: a.orgId, agentId: a.agentId, endUserId: 'alice' }
+    const userMessage = 'Remind me to call in 30 minutes'
+    const turn = await extractionTurn(a.agentId, scope.endUserId, userMessage, new Date('2030-09-08T10:00:00Z'))
+    const opts = { ...scope, userMessage, sourceTurnId: turn.id, llm: { provider: 'anthropic' as const, apiKey: 'test-key', model: 'test' } }
+    extractionText = '[{"title":"Call","dueAt":"2030-09-08T10:30:00Z"}]'
+    await extractReminders(opts)
+    const [original] = await listUserReminders(scope)
+    await cancelUserReminder(scope, original!.id)
+
+    extractionText = '[{"title":"Make the phone call","dueAt":"2030-09-08T10:40:00Z"},{"title":"Extra invented call","dueAt":"2030-09-08T11:00:00Z"}]'
+    await extractReminders(opts)
+    const rows = await db.select().from(reminders).where(eq(reminders.agentId, a.agentId))
+    expect(rows).toHaveLength(1)
+    expect(rows[0]).toMatchObject({ id: original!.id, status: 'cancelled', title: 'Call' })
+    expect(rows[0]!.dueAt.toISOString()).toBe('2030-09-08T10:30:00.000Z')
+  })
+
+  it('resolves relative dates from the persisted user turn for delayed legacy learning jobs', async () => {
+    const a = await makeOrgAgent('extraction-source-time')
+    const createdAt = new Date(Date.now() - 5 * 60_000)
+    const dueAt = new Date(createdAt.getTime() + 30 * 60_000)
+    const message = await extractionTurn(a.agentId, 'alice', 'Remind me to call in 30 minutes', createdAt)
+    const payload = { orgId: a.orgId, agentId: a.agentId, endUserId: 'alice', userMessageId: message.id,
+      userMessage: message.content, assistantMessage: 'I will remember that.', questionEmbedding: [1, 0, 0, 0, 0, 0, 0, 0],
+      topSimilarity: 0, provider: null, model: null, timezone: 'UTC', skipMemoryExtraction: true }
+    const previous = env.REMINDER_AUTO_EXTRACT
+    const callStart = vi.mocked(complete).mock.calls.length
+    env.REMINDER_AUTO_EXTRACT = true
+    extractionText = JSON.stringify([{ title: 'Call', dueAt: dueAt.toISOString() }])
+    try {
+      await processLearn(payload)
+      await processLearn(payload)
+    } finally { env.REMINDER_AUTO_EXTRACT = previous }
+    const extractionCalls = vi.mocked(complete).mock.calls.slice(callStart).filter(([input]) => input.system.startsWith('Extract concrete future commitments'))
+    expect(extractionCalls).toHaveLength(1)
+    expect(extractionCalls[0]![0].messages[0]!.content).toContain(`Current instant: ${message.createdAt.toISOString()}`)
+    const rows = await listUserReminders({ orgId: a.orgId, agentId: a.agentId, endUserId: 'alice' })
+    expect(rows).toHaveLength(1)
+    expect(rows[0]!.dueAt.toISOString()).toBe(dueAt.toISOString())
+  })
+
+  it('replays a capped partial plan without charging capacity for a cancelled slot', async () => {
+    const a = await makeOrgAgent('extraction-partial-replay')
+    const scope = { orgId: a.orgId, agentId: a.agentId, endUserId: 'alice' }
+    const turn = await extractionTurn(a.agentId, scope.endUserId, 'Call today and tomorrow at 5pm', new Date('2030-09-08T10:00:00Z'))
+    const items = [
+      { title: 'Call', dueAt: '2030-09-08T17:00:00.000Z', timezone: 'UTC', recurrence: null },
+      { title: 'Call', dueAt: '2030-09-09T17:00:00.000Z', timezone: 'UTC', recurrence: null },
+    ]
+    await db.update(schema.messages).set({ reminderExtractionPlan: { version: 1, items } }).where(eq(schema.messages.id, turn.id))
+    const first = await createReminder({ ...scope, ...items[0]!, dueAt: new Date(items[0]!.dueAt), source: 'auto', sourceTurnId: turn.id, idempotencyKey: `${turn.id}:slot:0` })
+    await cancelUserReminder(scope, first.id)
+    const unrelated = await createReminder({ ...scope, title: 'Unrelated appointment', dueAt: new Date('2030-09-11T17:00:00Z') })
+    const callStart = vi.mocked(complete).mock.calls.length
+    extractionText = '[{"title":"Changed date","dueAt":"2030-09-10T17:00:00Z"}]'
+    const previousCap = env.REMINDER_MAX_PER_USER
+    env.REMINDER_MAX_PER_USER = 2
+    try {
+      await extractReminders({ ...scope, userMessage: turn.content, sourceTurnId: turn.id, llm: { provider: 'anthropic', apiKey: 'test-key', model: 'test' } })
+    } finally { env.REMINDER_MAX_PER_USER = previousCap }
+    expect(vi.mocked(complete).mock.calls.length).toBe(callStart)
+    const rows = await db.select().from(reminders).where(eq(reminders.agentId, a.agentId))
+    expect(rows).toHaveLength(3)
+    expect(rows.find(row => row.id === first.id)!.status).toBe('cancelled')
+    expect(rows.find(row => row.id !== first.id && row.id !== unrelated.id)!.dueAt.toISOString()).toBe(items[1]!.dueAt)
+    expect(rows.filter(row => row.status === 'scheduled')).toHaveLength(2)
+  })
+
+  it('adopts legacy fingerprint-keyed schedules without reviving cancelled or completed reminders', async () => {
+    const a = await makeOrgAgent('extraction-legacy-adoption')
+    const scope = { orgId: a.orgId, agentId: a.agentId, endUserId: 'alice' }
+    const turn = await extractionTurn(a.agentId, scope.endUserId, 'Call in 30 minutes', new Date('2030-09-08T10:00:00Z'))
+    const legacy = []
+    for (const date of ['2030-09-08T10:30:00.000Z', '2030-09-09T10:30:00.000Z']) {
+      const fingerprint = JSON.stringify(['call', date, null])
+      legacy.push(await createReminder({ ...scope, title: 'Call', dueAt: new Date(date), source: 'auto', sourceTurnId: turn.id, idempotencyKey: `${turn.id}:${fingerprint}` }))
+    }
+    await cancelUserReminder(scope, legacy[0]!.id)
+    await db.update(reminders).set({ status: 'completed' }).where(eq(reminders.id, legacy[1]!.id))
+    extractionText = '[{"title":"Changed model date","dueAt":"2030-09-10T17:00:00Z"}]'
+    const callStart = vi.mocked(complete).mock.calls.length
+    const opts = { ...scope, userMessage: turn.content, sourceTurnId: turn.id, llm: { provider: 'anthropic' as const, apiKey: 'test-key', model: 'test' } }
+    await extractReminders(opts)
+    await extractReminders(opts)
+    expect(vi.mocked(complete).mock.calls.length).toBe(callStart)
+    const rows = await db.select().from(reminders).where(eq(reminders.agentId, a.agentId))
+    expect(rows).toHaveLength(2)
+    expect(rows.map(row => row.id).sort()).toEqual(legacy.map(row => row.id).sort())
+    expect(rows.map(row => row.status).sort()).toEqual(['cancelled', 'completed'])
+    const [saved] = await db.select({ plan: schema.messages.reminderExtractionPlan }).from(schema.messages).where(eq(schema.messages.id, turn.id))
+    expect(saved!.plan).toMatchObject({ version: 1, items: expect.arrayContaining(legacy.map(row => expect.objectContaining({ adoptedReminderId: row.id }))) })
+  })
+
+  it('leaves malformed and truncated extractions retryable, meters every attempt, and saves only a complete plan', async () => {
+    const a = await makeOrgAgent('extraction-retry')
+    const scope = { orgId: a.orgId, agentId: a.agentId, endUserId: 'alice' }
+    const turn = await extractionTurn(a.agentId, scope.endUserId, 'Call in one hour', new Date())
+    const valid = { title: 'Call', dueAt: future() }
+    const payload = { ...scope, userMessageId: turn.id, userMessage: turn.content, assistantMessage: 'OK',
+      topSimilarity: 0, provider: null, model: null, timezone: 'UTC', skipMemoryExtraction: true, skipTopicClassification: true }
+    const previous = env.REMINDER_AUTO_EXTRACT
+    env.REMINDER_AUTO_EXTRACT = true
+    try {
+      const invalid = [
+        { text: '[]', finishReason: 'length' as const },
+        { text: '[{"title":"Call"', finishReason: 'stop' as const },
+        { text: '{"items":[]}', finishReason: 'stop' as const },
+        { text: JSON.stringify([valid, { title: 'Empty date' }]), finishReason: 'stop' as const },
+        { text: JSON.stringify([valid, { ...valid, dueAt: '2030-02-30T12:00:00Z' }]), finishReason: 'stop' as const },
+      ]
+      for (const result of invalid) {
+        vi.mocked(complete).mockResolvedValueOnce({ ...result, inputTokens: 20, outputTokens: 10 })
+        await expect(processLearn(payload)).rejects.toThrow('learning job failed')
+        const [row] = await db.select().from(schema.messages).where(eq(schema.messages.id, turn.id))
+        expect(row!.reminderExtractionPlan).toBeNull()
+        expect(await listUserReminders(scope)).toHaveLength(0)
+      }
+      extractionText = JSON.stringify([valid])
+      await processLearn(payload)
+      await processLearn(payload)
+      expect(await listUserReminders(scope)).toMatchObject([{ title: 'Call', source: 'auto' }])
+      const [usage] = await db.select().from(schema.organizationUsage).where(eq(schema.organizationUsage.orgId, a.orgId))
+      expect(usage).toMatchObject({ inputTokens: 20 * (invalid.length + 1), outputTokens: 10 * (invalid.length + 1) })
+    } finally { env.REMINDER_AUTO_EXTRACT = previous }
+  })
+
+  it('persists empty extractions and rejects oversized saved plans instead of generating replacements', async () => {
+    const a = await makeOrgAgent('extraction-plan-validation')
+    const scope = { orgId: a.orgId, agentId: a.agentId, endUserId: 'alice' }
+    const turn = await extractionTurn(a.agentId, scope.endUserId, 'No concrete time to remind me', new Date('2030-09-08T10:00:00Z'))
+    const opts = { ...scope, userMessage: turn.content, sourceTurnId: turn.id, llm: { provider: 'anthropic' as const, apiKey: 'test-key', model: 'test' } }
+    extractionText = '[]'
+    await extractReminders(opts)
+    const callStart = vi.mocked(complete).mock.calls.length
+    extractionText = '[{"title":"Invented","dueAt":"2030-09-10T17:00:00Z"}]'
+    expect(await extractReminders(opts)).toEqual({ inputTokens: 0, outputTokens: 0 })
+    expect(vi.mocked(complete).mock.calls.length).toBe(callStart)
+    const item = { title: 'Call', dueAt: '2030-09-10T17:00:00.000Z', timezone: 'UTC', recurrence: null }
+    await db.update(schema.messages).set({ reminderExtractionPlan: { version: 1, items: Array(101).fill(item) } }).where(eq(schema.messages.id, turn.id))
+    await expect(extractReminders(opts)).rejects.toThrow()
+    await expect(extractReminders({ ...opts, endUserId: 'bob' })).rejects.toThrow('Reminder source turn not found')
+    expect(await listUserReminders(scope)).toEqual([])
+    expect(vi.mocked(complete).mock.calls.length).toBe(callStart)
   })
 })

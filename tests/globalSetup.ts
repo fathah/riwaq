@@ -9,7 +9,7 @@ function adminUrlAndName(url: string): { adminUrl: string; dbName: string } {
   const dbName = u.pathname.replace(/^\//, '')
   // Safety rail: we DROP this database. Refuse anything not clearly a test database,
   // so a misconfigured TEST_DATABASE_URL can never destroy a real one.
-  if (!/(^|_)test($|_)/.test(dbName)) {
+  if (!/^[a-zA-Z_][a-zA-Z0-9_]*$/.test(dbName) || !/(^|_)test($|_)/.test(dbName)) {
     throw new Error(`refusing to use non-test database '${dbName}' — its name must contain "test"`)
   }
   u.pathname = '/postgres'
@@ -29,6 +29,14 @@ export async function setup() {
   } finally {
     await admin.end()
   }
+  // Every test file starts from the same complete schema, independent of file
+  // ordering. Never load developer credentials while preparing fixtures.
+  Object.assign(process.env, { NODE_ENV:'test',DATABASE_URL:TEST_DB_URL,EMBEDDING_DIM:'8',
+    SECRET_ENCRYPTION_KEY:'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
+    END_USER_SIGNING_SECRET:'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=' })
+  const {migrate}=await import('../src/db/migrate')
+  const {sql}=await import('../src/db/client')
+  try {await migrate()} finally {await sql.end({timeout:5})}
 }
 
 export async function teardown() {

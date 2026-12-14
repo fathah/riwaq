@@ -1,20 +1,23 @@
-import { randomUUID } from 'node:crypto'
+import { randomUUID, createHash } from 'node:crypto'
 import { and, desc, eq, sql } from 'drizzle-orm'
 import { db } from '../db/client'
 import { agents, conversations, messages, endUsers } from '../db/schema'
 import { embedOne } from '../lib/embeddings'
-import { complete, streamText, estimateTokens, type ChatMessage, type FinishReason, type LlmConfig, type StreamDone, type LLMStream } from '../lib/llm'
+import { complete, streamText, estimateTokens, type ChatMessage, type FinishReason, type LlmConfig, type StreamDone, type LLMStream, type ToolCall } from '../lib/llm'
 import { searchChunks } from './retrieve'
 import { recallMemories, getMemoryRevision } from './memory'
 import { resolveLlmConfig } from './llm-config'
 import { buildSystemPrompt } from '../prompts/system'
 import type { LearnPayload } from './learn'
-import { BASIC_TOOLS, type ToolContext, type Action } from './tools'
+import { toolsForContext, type ToolContext, type Action } from './tools'
 import { validTimezone } from '../lib/reminder-time'
 import { claimToolRequest, loadToolJournal, saveToolRound, runJournaledTool } from './tool-journal'
 import { assertChatQuota, recordChatUsage, QuotaExceededError } from './usage'
 import { env } from '../env'
 import { ensureEndUser } from './users'
+import { routeTurn, type RoutePlan } from './router'
+import { learnedCalls, privateQueryKey, successfulReadPlan } from './learned-skills'
+import { getCorrection } from './corrections'
 
 const TOP_K = 6
 const HISTORY_MESSAGES = 10
@@ -46,7 +49,10 @@ export type PreparedTurn = {
   citations: Citation[]
   llm: LlmConfig
   toolContext?: ToolContext
-  finalize: (answer: string, inputTokens: number, outputTokens: number, details?: { completed: boolean; actions: Action[]; usageEstimated: boolean }) => Promise<void>
+  requestLease?: Awaited<ReturnType<typeof claimToolRequest>>
+  learnedCalls?: ToolCall[]
+  routing?: RoutePlan
+  finalize: (answer: string, inputTokens: number, outputTokens: number, details?: { completed: boolean; actions: Action[]; usageEstimated: boolean; calls?: ToolCall[] }) => Promise<void>
 }
 
 // One input shape for every entrypoint (native, OpenAI-compat, future adapters).
@@ -60,6 +66,10 @@ export type ChatTurnInput = {
   temperature?: number
   timezone?: string
   requestKey?: string
+  // Adapter-controlled delivery context. Native API turns are private; messaging
+  // adapters must explicitly mark any response delivered to multiple people.
+  visibility?: 'private' | 'group'
+  execution?: 'interactive' | 'scheduled'
 }
 
 // THE canonical chat result. Every serializer (native / OpenAI / future) reads
@@ -75,6 +85,7 @@ export type ChatResult = {
   finishReason: FinishReason
   actions: Action[]
   usageEstimated: boolean
+  routing?: Pick<RoutePlan,'route'|'source'|'reason'> | null
 }
 
 // Canonical streaming events (provider- and format-agnostic).
@@ -94,6 +105,9 @@ export type ChatStreamEvent =
  */
 export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTurn> {
   const { agent, endUserId, message } = input
+  if (!message.trim() || message.length > 20000) throw new ChatError('message must contain 1–20000 characters',400)
+  if (!endUserId.trim() || endUserId.length > 500) throw new ChatError('endUserId must contain 1–500 characters',400)
+  if (input.timezone && !validTimezone(input.timezone)) throw new ChatError('Invalid IANA timezone', 400)
   try {
     await assertChatQuota(agent.orgId)
   } catch (err) {
@@ -101,34 +115,73 @@ export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTur
     throw err
   }
 
+  // Claim externally supplied keys before writing history, changing a profile,
+  // calling the router, or sending SSE headers. A conflicting request has no turn.
+  if (!input.requestKey) return prepareAcceptedTurn(input)
+  const visibility = input.visibility ?? 'private'
+  const requestKey = visibility === 'group' ? `group:${input.requestKey}` : input.requestKey
+  const requestFingerprint = createHash('sha256').update(JSON.stringify([
+    message, visibility, input.execution ?? 'interactive',
+    input.requestKey.startsWith('channel:') ? null : input.conversationId ?? null,
+    input.historyOverride ? budgetHistory(input.historyOverride, env.HISTORY_CHAR_BUDGET) : null,
+    input.maxTokens ?? null, input.temperature ?? null, visibility === 'private' ? input.timezone ?? null : null,
+  ])).digest('hex')
+  const requestLease = await claimToolRequest({ agentId: agent.id, endUserId, requestKey, requestFingerprint })
+  try {
+    const prepared = await prepareAcceptedTurn(input, { requestKey, requestFingerprint, requestLease })
+    return { ...prepared, requestLease }
+  } catch (error) {
+    await requestLease.release()
+    throw error
+  }
+}
+
+async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
+  requestKey: string; requestFingerprint: string; requestLease: Awaited<ReturnType<typeof claimToolRequest>>
+}): Promise<PreparedTurn> {
+  const { agent, endUserId, message } = input
+  const visibility = input.visibility ?? 'private'
+  const personal = visibility === 'private'
+  const privateInteractive = personal && input.execution !== 'scheduled'
+  const queryKey = privateInteractive ? privateQueryKey(message) : undefined
   // Every entrypoint converges on an organization-owned user. Native/API users
   // keep the caller-supplied stable ID; channel adapters resolve their platform
   // identity before reaching this pipeline.
   await ensureEndUser(agent.orgId, endUserId)
-  if (input.timezone && !validTimezone(input.timezone)) throw new ChatError('Invalid IANA timezone', 400)
-  if (input.timezone) await db.update(endUsers).set({ timezone: input.timezone }).where(and(eq(endUsers.orgId, agent.orgId), eq(endUsers.id, endUserId)))
-  const [user] = await db.select({ timezone: endUsers.timezone }).from(endUsers).where(and(eq(endUsers.orgId, agent.orgId), eq(endUsers.id, endUserId))).limit(1)
-  const timezone = user?.timezone || 'UTC'
-  const memoryRevision = await getMemoryRevision(agent.id, endUserId)
+  const [user] = personal
+    ? await db.select({ timezone: endUsers.timezone }).from(endUsers).where(and(eq(endUsers.orgId, agent.orgId), eq(endUsers.id, endUserId))).limit(1)
+    : []
+  const timezone = personal ? input.timezone || user?.timezone || 'UTC' : 'UTC'
+  const timezoneKnown = personal && !!(input.timezone || user?.timezone)
+  const memoryRevision = personal ? await getMemoryRevision(agent.id, endUserId) : undefined
 
   // 1. Resolve or create the conversation. It must belong to this agent AND to
   // the same end user. A caller-supplied conversationId is NOT proof of identity,
   // so we compare the stored endUserId and refuse a mismatch — otherwise one user
   // could resume another user's conversation (and mis-attribute new memories).
   let conversationId = input.conversationId
+  const sourceId = identity?.requestLease.sourceTurnId
+  if (sourceId) {
+    const [source] = await db.select({ conversationId: messages.conversationId, content: messages.content })
+      .from(messages).where(and(eq(messages.id, sourceId), eq(messages.role, 'user'))).limit(1)
+    if (!source || message !== source.content) throw new ChatError('Original request is no longer available', 409)
+    conversationId = source.conversationId
+  }
   if (conversationId) {
     const [conv] = await db
-      .select({ id: conversations.id, endUserId: conversations.endUserId })
+      .select({ id: conversations.id, endUserId: conversations.endUserId, visibility: conversations.visibility })
       .from(conversations)
       .where(and(eq(conversations.id, conversationId), eq(conversations.agentId, agent.id)))
       .limit(1)
     if (!conv) throw new ChatError('conversation not found', 404)
     if (conv.endUserId !== endUserId)
       throw new ChatError('conversation does not belong to this end user', 403)
+    if (conv.visibility !== visibility)
+      throw new ChatError('conversation does not belong to this delivery context', 403)
   } else {
     const [conv] = await db
       .insert(conversations)
-      .values({ agentId: agent.id, endUserId })
+      .values({ agentId: agent.id, endUserId, visibility })
       .returning({ id: conversations.id })
     conversationId = conv!.id
   }
@@ -136,14 +189,22 @@ export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTur
   // Resolve the effective LLM config (agent → org → .env).
   const llm = await resolveLlmConfig(agent.orgId, { provider: agent.provider, model: agent.model })
 
-  // 2. Embed the user message (query side).
-  const queryEmbedding = await embedOne(message, 'query')
+  const dbHistory = input.historyOverride ?? await loadHistory(conversationId, sourceId)
+  const [routing, correction, routine] = await Promise.all([
+    input.execution === 'scheduled'
+      ? { route: 'action' as const, source: 'fast' as const, reason: 'scheduled workflow', query: message, usage: { inputTokens: 0, outputTokens: 0 } }
+      : routeTurn({ message, history: dbHistory, llm, toolsEnabled: env.AGENT_TOOLS_ENABLED }),
+    queryKey ? getCorrection(agent.id, endUserId, queryKey) : null,
+    queryKey && env.AGENT_TOOLS_ENABLED && !sourceId ? learnedCalls({agentId: agent.id, endUserId}, queryKey) : [],
+  ])
+  const needsKnowledge = routing.route === 'knowledge' || correction?.source === 'knowledge'
+  const needsMemory = personal && (needsKnowledge || routing.route === 'memory')
+  const queryEmbedding = needsKnowledge || needsMemory ? await embedOne(correction?.source === 'knowledge' ? message : routing.query, 'query') : undefined
 
   // 3 + 4. Retrieve knowledge + recall memory (+ history if not overridden).
-  const [retrieved, memoryFacts, dbHistory] = await Promise.all([
-    searchChunks(agent.id, queryEmbedding, TOP_K),
-    recallMemories(agent.id, endUserId, queryEmbedding),
-    input.historyOverride ? Promise.resolve([] as ChatMessage[]) : loadHistory(conversationId),
+  const [retrieved, memoryFacts] = await Promise.all([
+    needsKnowledge ? searchChunks(agent.id, queryEmbedding!, TOP_K, { endUserId, visibility }) : Promise.resolve([]),
+    needsMemory ? recallMemories(agent.id, endUserId, queryEmbedding!) : Promise.resolve([] as string[]),
   ])
   // Bound history characters so neither long DB turns nor an arbitrarily large
   // client-supplied OpenAI history can blow the model's context window.
@@ -153,11 +214,14 @@ export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTur
   const system = buildSystemPrompt({
     agentSystemPrompt: agent.systemPrompt,
     memories: memoryFacts,
+    correction: correction && (correction.source === 'customer' ||
+      retrieved.some(r => r.id === correction.chunkId && r.content.includes(correction.text))) ? correction : null,
     context: retrieved.map((r) => ({ content: r.content, documentName: r.documentName, kbName: r.kbName })),
     toolsEnabled: env.AGENT_TOOLS_ENABLED,
     timezone,
-    timezoneKnown: !!user?.timezone,
-  })
+    timezoneKnown,
+    visibility,
+  }) + `\nTurn route: ${routing.route}. ${needsKnowledge ? 'Use the retrieved knowledge, and search again if necessary.' : 'Knowledge is available through search_knowledge when needed; no source has been retrieved yet.'} ${input.execution === 'scheduled' ? 'Execute the saved workflow. Do not create further schedules or mutate personal memory.' : ''}`
   const llmMessages: ChatMessage[] = [...history, { role: 'user', content: message }]
 
   const citations: Citation[] = retrieved.map((r) => ({
@@ -168,46 +232,68 @@ export async function prepareChatTurn(input: ChatTurnInput): Promise<PreparedTur
     kbName: r.kbName,
     similarity: Number(r.similarity.toFixed(4)),
   }))
-  // Best retrieval similarity (post-threshold). 0 ⇒ nothing cleared the floor ⇒ a
-  // likely knowledge gap. Recorded per question for the learning report.
-  const topSimilarity = retrieved[0]?.similarity ?? 0
-
-  // Persist the user message now so the learning loop can reference it.
-  const [userMsg] = await db
-    .insert(messages)
-    .values({ conversationId, role: 'user', content: message })
-    .returning({ id: messages.id })
+  // Bind keyed requests to a single user turn. Retrying must not change a
+  // newer profile setting or move a confirmation into another conversation.
+  const userMsg = sourceId ? { id: sourceId } : await db.transaction(async tx => {
+    const [turn] = await tx.insert(messages)
+      .values({ conversationId: conversationId!, role: 'user', content: message })
+      .returning({ id: messages.id })
+    if (identity) {
+      const bound = await tx.execute(sql`UPDATE agent_tool_requests SET source_turn_id = ${turn!.id}
+        WHERE agent_id = ${agent.id} AND end_user_id = ${endUserId} AND request_key = ${identity.requestKey}
+        AND lease_token = ${identity.requestLease.token} AND lease_until > clock_timestamp()
+        AND source_turn_id IS NULL RETURNING source_turn_id`)
+      if (!bound.length) throw new ChatError('Request lease lost', 409)
+    }
+    if (privateInteractive && input.timezone && input.timezone !== user?.timezone) {
+      await tx.update(endUsers).set({ timezone: input.timezone }).where(and(eq(endUsers.orgId, agent.orgId), eq(endUsers.id, endUserId)))
+    }
+    return turn!
+  })
 
   const messageId = randomUUID()
   const finalize: PreparedTurn['finalize'] = async (answer, inputTokens, outputTokens, details) => {
     const completed = details?.completed ?? true
     const actions = details?.actions ?? []
+    const searchedKnowledge = actions.some(a => a.name === 'search_knowledge' && a.status === 'ok')
+    const social = routing.route === 'conversation' && routing.source === 'fast'
     const payload: LearnPayload = {
       agentId: agent.id, orgId: agent.orgId, endUserId,
-      userMessageId: userMsg!.id, userMessage: message, assistantMessage: answer,
-      questionEmbedding: queryEmbedding, topSimilarity, provider: agent.provider, model: agent.model,
-      timezone, skipReminderExtraction: actions.some(a => a.name.includes('reminder')),
-      memoryRevision,
-      skipMemoryExtraction: actions.some(a => ['remember_fact', 'forget_memory'].includes(a.name)),
+      userMessageId: userMsg.id, userMessage: message, assistantMessage: answer,
+      questionEmbedding: queryEmbedding,
+      topSimilarity: Math.max(0, ...citations.map(c => c.similarity)),
+      provider: agent.provider, model: agent.model, timezone, memoryRevision,
+      skipReminderExtraction: !privateInteractive || !timezoneKnown || social || routing.route === 'clarify'
+        || actions.some(a => a.name.includes('reminder') || a.name.includes('schedule')),
+      skipMemoryExtraction: !privateInteractive || social || ['action', 'clarify'].includes(routing.route)
+        || actions.some(a => ['remember_fact', 'forget_memory'].includes(a.name)),
+      skipTopicClassification: !needsKnowledge && !searchedKnowledge,
     }
     await db.transaction(async tx => {
       const inserted = await tx.insert(messages).values({
-      id: messageId,
-      conversationId: conversationId!,
-      role: 'assistant',
-      content: answer,
-      usedChunkIds: citations.map(c => c.chunkId),
-      tokens: inputTokens + outputTokens,
-      replyToMessageId: userMsg!.id, completed, actions, usageEstimated: details?.usageEstimated ?? false,
+        id: messageId,
+        conversationId: conversationId!,
+        role: 'assistant',
+        content: answer,
+        privateQueryKey: completed ? queryKey : undefined,
+        readPlan: completed && queryKey && answer.trim() ? successfulReadPlan(details?.calls ?? [], actions) : null,
+        usedChunkIds: citations.map(c => c.chunkId),
+        tokens: inputTokens + outputTokens,
+        replyToMessageId: userMsg.id, completed, actions, usageEstimated: details?.usageEstimated ?? false,
+        routing: { route: routing.route, source: routing.source, reason: routing.reason },
       }).onConflictDoNothing().returning({ id: messages.id })
       if (!inserted.length) return
       await recordChatUsage(agent.orgId, inputTokens, outputTokens, tx)
-      if (completed) await tx.execute(sql`INSERT INTO learning_jobs (message_id, payload) VALUES (${messageId}, ${JSON.stringify(payload)}::jsonb) ON CONFLICT DO NOTHING`)
+      if (completed && input.execution !== 'scheduled') await tx.execute(sql`INSERT INTO learning_jobs (message_id, payload) VALUES (${messageId}, ${JSON.stringify(payload)}::jsonb) ON CONFLICT DO NOTHING`)
     })
   }
 
-  return { conversationId, messageId, system, llmMessages, citations, llm, finalize,
-    ...(env.AGENT_TOOLS_ENABLED ? { toolContext: { orgId: agent.orgId, agentId: agent.id, endUserId, timezone, memoryRevision, sourceTurnId: userMsg!.id, requestKey: input.requestKey ?? userMsg!.id } } : {}),
+  return { conversationId, messageId, system, llmMessages, citations, llm, finalize, routing,
+    learnedCalls: routing.route === 'clarify' ? [] : routine,
+    ...(env.AGENT_TOOLS_ENABLED ? { toolContext: { orgId: agent.orgId, agentId: agent.id, endUserId, conversationId,timezone, memoryRevision, visibility, execution: input.execution,userMessage:message,
+      sourceTurnId: userMsg.id,
+      requestKey: identity?.requestKey ?? (personal ? userMsg.id : `group:${userMsg.id}`),
+      requestFingerprint: identity?.requestFingerprint } } : {}),
   }
 }
 
@@ -231,12 +317,12 @@ export async function* streamPrepared(prepared: PreparedTurn, opts: RunOpts = {}
 // for audit with completed=false and never submitted to the learning publisher.
 async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boolean): AsyncGenerator<ChatStreamEvent> {
   const { system, llmMessages, citations, conversationId, messageId, llm, finalize, toolContext } = prepared
-  yield { type: 'meta', conversationId, messageId, citations, model: llm.model }
   const history = [...llmMessages]
   const actions: Action[] = []
+  const executedCalls: ToolCall[] = []
   let answer = ''
-  let inputTokens = 0
-  let outputTokens = 0
+  let inputTokens = prepared.routing?.usage.inputTokens ?? 0
+  let outputTokens = prepared.routing?.usage.outputTokens ?? 0
   let usageEstimated = false
   let completed = false
   let started = false
@@ -247,7 +333,7 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
   let toolCount = 0
   let toolResultBudget = 24_000
   let firstRound = 0
-  let lease: Awaited<ReturnType<typeof claimToolRequest>> | undefined
+  let lease = prepared.requestLease
   const checkAbort = () => { if (opts.signal?.aborted) throw new Error('Request cancelled') }
   const addCitations = (sources?: Citation[]) => {
     for (const citation of sources ?? []) if (!citations.some(c => c.chunkId === citation.chunkId)) citations.push(citation)
@@ -259,9 +345,18 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
   }
 
   try {
+    yield { type: 'meta', conversationId, messageId, citations, model: llm.model }
+    const socialOnly = prepared.routing?.route === 'conversation' && prepared.routing.source === 'fast'
+    const availableTools = toolContext && !socialOnly ? await toolsForContext(toolContext) : []
     if (toolContext) {
-      lease = await claimToolRequest(toolContext)
-      const saved = await loadToolJournal(toolContext)
+      lease ??= await claimToolRequest(toolContext)
+      let saved = await loadToolJournal(toolContext)
+      const allowed = new Set(availableTools.map(tool => tool.name))
+      if (!saved.length && prepared.learnedCalls?.length && prepared.learnedCalls.every(call => allowed.has(call.name))) {
+        checkAbort()
+        saved = await saveToolRound(toolContext, 0, 0, '', prepared.learnedCalls, lease.token)
+      }
+      if (saved.some(row => !allowed.has(row.name))) throw new ChatError('Saved action is not available in this conversation', 403)
       for (const round of [...new Set(saved.map(r => r.round))]) {
         const rows = saved.filter(r => r.round === round)
         history.push({ role: 'assistant', content: rows[0]!.assistant_text, toolCalls: rows.map(r => ({ id: r.call_id, name: r.name, arguments: r.arguments })) })
@@ -269,6 +364,7 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
           checkAbort()
           await lease.assert()
           const result = await runJournaledTool(toolContext, row)
+          executedCalls.push({id:row.call_id, name:row.name, arguments:row.arguments})
           addCitations(result.citations)
           actions.push(result.action)
           history.push({ role: 'tool', toolCallId: row.call_id, content: fitToolResult(result) })
@@ -280,7 +376,7 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
     for (let round = firstRound; round <= env.AGENT_MAX_TOOL_ROUNDS; round++) {
       checkAbort()
       // Once the budget is used, request a final answer with no more tools.
-      const tools = toolContext && round < env.AGENT_MAX_TOOL_ROUNDS && toolCount < 12 ? BASIC_TOOLS : undefined
+      const tools = toolContext && round < env.AGENT_MAX_TOOL_ROUNDS && toolCount < 12 ? availableTools : undefined
       const callOpts = { config: llm, system, messages: history, tools, maxTokens: opts.maxTokens, temperature: opts.temperature, signal: opts.signal }
       let response: StreamDone & { text?: string }
       currentText = ''
@@ -309,6 +405,8 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
       usageEstimated ||= response.usageEstimated ?? false
       active = undefined
       started = false
+      checkAbort()
+      await lease?.assert()
       finishReason = response.finishReason
       const calls = response.toolCalls ?? []
       if (!calls.length) {
@@ -320,12 +418,14 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
       }
       if (finishReason !== 'tool_use' || response.completed === false) throw new Error('Incomplete tool request')
       if (calls.some(c => typeof c.id !== 'string' || !c.id || c.id.length > 200 || typeof c.name !== 'string' || c.name.length > 100 || typeof c.arguments !== 'string' || c.arguments.length > 16_000)) throw new Error('Invalid or oversized tool request')
-      const rows = await saveToolRound(toolContext, round, toolCount, currentText, calls)
+      if (calls.some(call => !tools.some(tool => tool.name === call.name))) throw new ChatError('Agent requested an unavailable tool', 422)
+      const rows = await saveToolRound(toolContext, round, toolCount, currentText, calls, lease!.token)
       history.push({ role: 'assistant', content: currentText, toolCalls: calls })
       for (const row of rows) {
         checkAbort()
         await lease!.assert()
         const result = await runJournaledTool(toolContext, row)
+        executedCalls.push({id:row.call_id, name:row.name, arguments:row.arguments})
         addCitations(result.citations)
         actions.push(result.action)
         const content = fitToolResult(result)
@@ -347,13 +447,14 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
       outputTokens += partial?.outputTokens ?? estimateTokens(currentText)
       usageEstimated ||= partial?.usageEstimated ?? true
     }
-    try { await finalize(answer, inputTokens, outputTokens, { completed, actions, usageEstimated }) }
+    try { await finalize(answer, inputTokens, outputTokens, { completed, actions, usageEstimated, calls: executedCalls }) }
     finally { await lease?.release() }
   }
 
   yield { type: 'done', result: {
     conversationId, messageId, answer, citations, model: llm.model,
     usage: { inputTokens, outputTokens }, finishReason, actions, usageEstimated,
+    routing: prepared.routing ? {route:prepared.routing.route,source:prepared.routing.source,reason:prepared.routing.reason} : null,
   } }
 }
 
@@ -369,11 +470,13 @@ export async function* streamChatTurn(input: ChatTurnInput): AsyncGenerator<Chat
   yield* streamPrepared(prepared, { maxTokens: input.maxTokens, temperature: input.temperature })
 }
 
-async function loadHistory(conversationId: string): Promise<ChatMessage[]> {
+async function loadHistory(conversationId: string, before?: string): Promise<ChatMessage[]> {
   const rows = await db
     .select({ role: messages.role, content: messages.content })
     .from(messages)
-    .where(and(eq(messages.conversationId, conversationId), eq(messages.completed, true)))
+    .where(and(eq(messages.conversationId, conversationId), eq(messages.completed, true),
+      sql`${messages.feedback} IS DISTINCT FROM 'down'`,
+      before ? sql`${messages.createdAt} < (SELECT created_at FROM messages WHERE id = ${before})` : undefined))
     .orderBy(desc(messages.createdAt))
     .limit(HISTORY_MESSAGES)
   return rows

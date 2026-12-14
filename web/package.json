@@ -10,7 +10,7 @@
   },
   "dependencies": {
     "@fontsource-variable/manrope": "^5.2.8",
-    "next": "16.2.10",
+    "next": "16.4.6",
     "react": "19.2.7",
     "react-dom": "19.2.7",
     "react-hot-toast": "^2.6.0"
@@ -20,10 +20,5 @@
     "@types/react": "19.2.17",
     "@types/react-dom": "^19.2.3",
     "typescript": "^5.9.3"
-  },
-  "overrides": {
-    "next": {
-      "postcss": "8.5.10"
-    }
   }
 }

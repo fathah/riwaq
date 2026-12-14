@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { desc, eq } from 'drizzle-orm'
+import { and, desc, eq, isNull, or } from 'drizzle-orm'
 import { db } from '../db/client'
 import { agents, agentKnowledgeBases, knowledgeBases } from '../db/schema'
 import { orgAuth } from '../middleware/auth'
@@ -85,11 +85,14 @@ agentsRoute.get('/agents/:id', async (c) => {
   const agent = await getAgentInOrg(c.req.param('id'), orgId)
   if (!agent) return c.json({ error: 'agent not found' }, 404)
 
+  // Shared collections are available without a legacy agent link. A general
+  // agent overview has no individual customer context.
   const kbs = await db
     .select({ id: knowledgeBases.id, name: knowledgeBases.name, isDefault: knowledgeBases.isDefault })
-    .from(agentKnowledgeBases)
-    .innerJoin(knowledgeBases, eq(knowledgeBases.id, agentKnowledgeBases.knowledgeBaseId))
-    .where(eq(agentKnowledgeBases.agentId, agent.id))
+    .from(knowledgeBases)
+    .where(and(eq(knowledgeBases.orgId, orgId), isNull(knowledgeBases.endUserId),
+      or(eq(knowledgeBases.isDefault, false), eq(knowledgeBases.agentId, agent.id))))
+    .orderBy(desc(knowledgeBases.isDefault), desc(knowledgeBases.createdAt))
 
   // Show the effective LLM config (after agent → org → .env resolution), minus the key.
   const resolved = await resolveLlmConfig(orgId, { provider: agent.provider, model: agent.model })

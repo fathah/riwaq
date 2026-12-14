@@ -13,7 +13,7 @@ describe('OpenAPI contract', () => {
       paths: Record<string, unknown>
     }
     expect(spec.openapi).toBe('3.1.0')
-    expect(spec.info.version).toBe('1.6.0')
+    expect(spec.info.version).toBe('1.7.0')
 
     // Chat surfaces (native + OpenAI-compatible).
     expect(spec.paths['/agents/{id}/chat']).toBeDefined()
@@ -27,6 +27,10 @@ describe('OpenAPI contract', () => {
       '/organizations/learning',
       '/organizations/webhook',
       '/agents/{id}/analytics/learning',
+      '/agents/{id}/evaluations/sets',
+      '/agents/{id}/evaluations/sets/{setId}/runs',
+      '/agents/{id}/learned-skills',
+      '/agents/{id}/learned-skills/{skillId}',
       '/agents/{id}/learned-answers',
       '/agents/{id}/learned-answers/{laId}/approve',
       '/agents/{id}/learned-answers/{laId}/retry',
@@ -38,12 +42,30 @@ describe('OpenAPI contract', () => {
       '/agents/{id}/reminders/{rid}/retry',
       '/channels',
       '/agents/{id}/channels/telegram',
+      '/agents/{id}/channel-events',
+      '/agents/{id}/channel-events/{eventId}/retry',
       '/agents/{id}/memories',
       '/agents/{id}/memories/{memoryId}',
       '/users',
       '/users/connect',
       '/users/{userId}',
       '/users/{userId}/memories',
+      '/users/{userId}/token',
+      '/agents/{id}/customer-knowledge-bases',
+      '/agents/{id}/channels/whatsapp',
+      '/agents/{id}/channels/{channelId}/whatsapp',
+      '/webhooks/whatsapp/{channelId}',
+      '/integration-secrets',
+      '/agents/{id}/api-tools',
+      '/agents/{id}/api-tools/{toolId}',
+      '/agents/{id}/api-tool-runs',
+      '/agents/{id}/api-tool-runs/{runId}/resolve',
+      '/agents/{id}/schedules',
+      '/agents/{id}/schedules/{scheduleId}',
+      '/agents/{id}/schedules/{scheduleId}/runs',
+      '/agents/{id}/schedules/{scheduleId}/retry',
+      '/knowledge-bases/{kbId}/ingestion-jobs',
+      '/knowledge-bases/{kbId}/ingestion-jobs/{docId}/retry',
     ]) {
       expect(spec.paths[path], `missing ${path}`).toBeDefined()
     }
@@ -68,7 +90,7 @@ describe('OpenAPI contract', () => {
     expect(openApiDocument.components.schemas.LearningReport.properties.coverage.deprecated).toBe(true)
     expect(openApiDocument.components.schemas.Reminder.properties.scheduledFor).toBeDefined()
     expect(openApiDocument.components.schemas.ReminderDelivery.properties.occurrenceId).toBeDefined()
-    expect(openApiDocument.paths['/messages/{id}/feedback'].post.security).toEqual([{ orgApiKey: [], endUserToken: [] }])
+    expect(openApiDocument.paths['/messages/{id}/feedback'].post.security).toEqual([{ orgApiKey: [], endUserToken: [] }, { endUserToken: [] }, { customerBearer: [] }])
   })
 
   it('documents recoverable learning jobs and final stream citations', () => {

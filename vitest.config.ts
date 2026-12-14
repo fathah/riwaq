@@ -12,6 +12,7 @@ export default defineConfig({
     fileParallelism: false,
     env: {
       DATABASE_URL: TEST_DB,
+      TEST_DATABASE_URL: TEST_DB,
       NODE_ENV: 'test',
       EMBEDDING_DIM: '8',
       ANTHROPIC_API_KEY: 'test-key',
@@ -19,6 +20,8 @@ export default defineConfig({
       END_USER_SIGNING_SECRET: 'MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=',
       ADMIN_TOKEN: 'test-admin-token',
       LLM_ALLOWED_HOSTS: '',
+      AGENT_ROUTING_ENABLED: '0',
+      API_TOOL_ALLOWED_HOSTS: 'tools.example.com',
       // The suite creates many orgs/requests from one "IP"; don't rate-limit tests.
       RATE_LIMIT_PER_ORG: '1000000',
       RATE_LIMIT_SIGNUP_PER_IP: '1000000',

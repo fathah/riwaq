@@ -13,6 +13,8 @@ import {
   updateEndUser,
 } from '../services/users'
 import type { AppEnv } from '../types'
+import { signEndUserToken } from '../lib/end-user-token'
+import { env } from '../env'
 
 export const usersRoute = new Hono<AppEnv>()
 usersRoute.use('*', orgAuth)
@@ -51,6 +53,19 @@ usersRoute.get('/users/:userId', async (c) => {
   const user = await getEndUser(c.get('orgId'), userId)
   if (!user) return c.json({ error: 'user not found' }, 404)
   return c.json({ user, identities: await listUserIdentities(c.get('orgId'), userId) })
+})
+
+// Trusted tenant backends obtain scoped customer tokens without ever receiving
+// the deployment-wide signing key. Never put organization API keys in browsers.
+usersRoute.post('/users/:userId/token', async c => {
+  const parsed = z.object({expiresInSeconds:z.number().int().min(60).max(86400).default(3600)}).strict().safeParse(await c.req.json().catch(()=>({})))
+  if (!parsed.success) return c.json({error:parsed.error.flatten()},400)
+  const user = await getEndUser(c.get('orgId'),c.req.param('userId'))
+  if (!user) return c.json({error:'user not found'},404)
+  if (!env.END_USER_SIGNING_SECRET) return c.json({error:'End-user token signing is not configured'},503)
+  const expiresAt=Math.floor(Date.now()/1000)+parsed.data.expiresInSeconds
+  c.header('Cache-Control','no-store')
+  return c.json({token:signEndUserToken({sub:user.id,orgId:c.get('orgId'),exp:expiresAt}),expiresAt},201)
 })
 
 usersRoute.patch('/users/:userId', async (c) => {

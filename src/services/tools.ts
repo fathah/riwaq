@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
-import { and, desc, eq } from 'drizzle-orm'
+import { and, desc, eq, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/client'
-import { memories, endUsers } from '../db/schema'
+import { memories } from '../db/schema'
 import { embedOne } from '../lib/embeddings'
 import type { ToolCall, ToolDefinition } from '../lib/llm'
 import { parseReminderDateTime, validTimezone } from '../lib/reminder-time'
@@ -10,6 +10,7 @@ import { applyUserMemoryOperation, getMemoryRevision } from './memory'
 import { searchChunks } from './retrieve'
 import { createUserReminder, listUserReminders, cancelUserReminder } from './reminders'
 import type { Citation } from './chat'
+import { apiToolDefinitions, executeApiTool, listPendingApiActions } from './api-tools'
 
 export type Action = { name: string; status: 'ok' | 'error'; summary: string }
 export type ToolContext = {
@@ -21,6 +22,12 @@ export type ToolContext = {
   requestKey: string
   operationKey?: string
   memoryRevision?: number
+  // Supplied by the trusted adapter, never by model arguments or API bodies.
+  visibility?: 'private' | 'group'
+  execution?: 'interactive' | 'scheduled'
+  userMessage?: string
+  requestFingerprint?: string
+  conversationId?: string
 }
 type ToolResult = { content: string; action: Action; citations?: Citation[]; memoryRevision?: number }
 
@@ -39,10 +46,30 @@ export const BASIC_TOOLS: ToolDefinition[] = [
     recurrence: { type: ['string', 'null'], enum: ['daily', 'weekly', 'monthly', 'yearly', null] },
   }, ['title', 'message', 'dueAt', 'timezone']) },
   { name: 'cancel_reminder', description: 'Cancel a specific reminder belonging to the current user, only when requested. Ask which one if ambiguous.', parameters: object({ reminderId: str('Reminder UUID returned by list_reminders') }, ['reminderId']) },
-  { name: 'list_memories', description: 'Read this user’s remembered facts so they can inspect or correct them. Does not include other users or shared memory.', parameters: object({}) },
+  { name: 'list_memories', description: 'Read this user’s own remembered facts. Search with a short keyword to find an older fact for correction or deletion. Use nextOffset to page through more matches.', parameters: object({
+    query: str('Optional case-insensitive text to find in the fact'),
+    offset: { type: 'integer', minimum: 0, description: 'The previous page’s nextOffset' },
+  }) },
   { name: 'remember_fact', description: 'Remember a fact explicitly stated by this user. For a correction, first list memories and supply the old memoryId to replace it. Never store a guess from the assistant.', parameters: object({ fact: str('A short durable fact stated by the user'), memoryId: str('Optional existing memory UUID to correct') }, ['fact']) },
   { name: 'forget_memory', description: 'Delete one of this user’s memories when they ask you to forget it. First list memories to identify the ID.', parameters: object({ memoryId: str('Memory UUID returned by list_memories') }, ['memoryId']) },
+  { name: 'create_schedule', description: 'Create a saved workflow only when this user explicitly requests it. Use a five-field cron expression plus IANA timezone, or a precise one-off runAt. The saved prompt will run later with this customer’s approved tools and deliver privately. Never create nested workflows during a scheduled run.', parameters: object({title:str('Workflow title'),prompt:str('The exact task to execute later'),timezone:str('Confirmed IANA timezone'),cronExpression:str('Five numeric cron fields minute hour day-of-month month day-of-week'),runAt:str('One-off ISO datetime with offset; omit if using cron')},['title','prompt','timezone']) },
+  { name: 'list_schedules', description: 'List saved workflows belonging to the current customer, including their IDs before cancellation.', parameters: object({}) },
+  { name: 'cancel_schedule', description: 'Cancel a specific saved workflow only at the current customer’s request. Identify it with list_schedules first.', parameters: object({scheduleId:str('Saved workflow UUID')},['scheduleId']) },
+  { name: 'list_pending_actions', description: 'Read this customer’s exact external API actions awaiting confirmation. On a Confirm or Approve reply, inspect these details, then call the matching api_* tool with the saved parameters. Never change parameters or claim an unexecuted action succeeded.', parameters: object({}) },
 ]
+
+/** Public conversations can use business knowledge, but cannot read or mutate
+ * the sender's private account state. This is enforced again at execution. */
+export function toolsForVisibility(visibility: 'private' | 'group' = 'private', execution?: 'interactive'|'scheduled'): ToolDefinition[] {
+  const tools = visibility === 'group'
+    ? BASIC_TOOLS.filter(tool => tool.name === 'current_time' || tool.name === 'search_knowledge')
+    : BASIC_TOOLS
+  return execution === 'scheduled' ? tools.filter(tool => ['current_time','search_knowledge','list_memories','list_reminders'].includes(tool.name)) : tools
+}
+
+export async function toolsForContext(ctx: ToolContext): Promise<ToolDefinition[]> {
+  return [...toolsForVisibility(ctx.visibility,ctx.execution),...await apiToolDefinitions(ctx)]
+}
 
 const shortText = z.string().trim().min(1).max(500)
 const reminderInput = z.object({
@@ -56,10 +83,44 @@ export async function executeTool(ctx: ToolContext, call: ToolCall): Promise<Too
   let result: unknown
   let citations: Citation[] | undefined
   let memoryRevision: number | undefined
+  let nextOffset: number | null | undefined
   try {
+    if (!call.name.startsWith('api_') && !toolsForVisibility(ctx.visibility,ctx.execution).some(tool => tool.name === call.name)) throw new Error('Unknown or disabled tool')
     if (call.arguments.length > 16_000) throw new Error('Tool arguments are too large')
     const args: unknown = JSON.parse(call.arguments)
+    if (call.name.startsWith('api_')) return await executeApiTool(ctx,call.name,args)
     switch (call.name) {
+      case 'list_pending_actions': {
+        z.object({}).strict().parse(args)
+        result=await listPendingApiActions(ctx)
+        summary='Checked your pending actions'
+        break
+      }
+      case 'create_schedule': {
+        const input = z.object({title:z.string().trim().min(1).max(200),prompt:z.string().trim().min(1).max(4000),timezone:z.string().refine(validTimezone),cronExpression:z.string().max(100).optional(),runAt:z.string().max(80).regex(/T\d{2}:\d{2}/,'Provide an explicit date and time').optional()}).strict().parse(args)
+        const { createSchedule } = await import('./schedules')
+        const runAt = input.runAt ? parseReminderDateTime(input.runAt,input.timezone) : undefined
+        if (input.runAt && !runAt) throw new Error('Invalid workflow date/time')
+        const row = await createSchedule({...ctx,...input,...(runAt?{runAt}:{}),idempotencyKey:ctx.operationKey??`${ctx.requestKey}:${call.id}`,requireDelivery:true} as Parameters<typeof createSchedule>[0])
+        result = {id:row.id,title:row.title,timezone:row.timezone,nextRunAt:row.nextRunAt,cronExpression:row.cronExpression,status:row.status}
+        summary = `Scheduled workflow: ${row.title}`
+        break
+      }
+      case 'list_schedules': {
+        z.object({}).strict().parse(args)
+        const { listSchedules } = await import('./schedules')
+        result = await listSchedules(ctx,undefined,30,0)
+        summary = 'Checked your saved workflows'
+        break
+      }
+      case 'cancel_schedule': {
+        const {scheduleId} = z.object({scheduleId:z.string().uuid()}).strict().parse(args)
+        const {cancelSchedule} = await import('./schedules')
+        if (!await cancelSchedule(ctx,scheduleId)) throw new Error('No cancellable workflow with that ID')
+        result = {id:scheduleId,status:'cancelled'}
+        summary = 'Cancelled your saved workflow'
+        break
+      }
       case 'current_time': {
         z.object({}).strict().parse(args)
         const now = new Date()
@@ -69,7 +130,7 @@ export async function executeTool(ctx: ToolContext, call: ToolCall): Promise<Too
       }
       case 'search_knowledge': {
         const { query } = z.object({ query: shortText }).strict().parse(args)
-        const chunks = await searchChunks(ctx.agentId, await embedOne(query, 'query'))
+        const chunks = await searchChunks(ctx.agentId, await embedOne(query, 'query'), 6, { endUserId: ctx.endUserId, visibility: ctx.visibility })
         citations = chunks.map(c => ({ chunkId: c.id, documentId: c.documentId, documentName: c.documentName, knowledgeBaseId: c.knowledgeBaseId, kbName: c.kbName, similarity: c.similarity }))
         result = chunks.map(c => ({ text: c.content, documentName: c.documentName, documentId: c.documentId, chunkId: c.id }))
         summary = `Found ${chunks.length} knowledge sources`
@@ -87,7 +148,6 @@ export async function executeTool(ctx: ToolContext, call: ToolCall): Promise<Too
         if (!dueAt) throw new Error('Invalid or ambiguous date/time. Ask the user for an explicit time and timezone.')
         const identity = createHash('sha256').update(ctx.operationKey ?? ctx.requestKey + JSON.stringify({ ...input, dueAt: dueAt.toISOString() })).digest('hex')
         const r = await createUserReminder({ ...ctx, ...input, dueAt, idempotencyKey: `tool:${identity}` })
-        await db.update(endUsers).set({ timezone: input.timezone }).where(and(eq(endUsers.orgId, ctx.orgId), eq(endUsers.id, ctx.endUserId)))
         result = { id: r.id, title: r.title, dueAt: r.dueAt, timezone: r.timezone, status: r.status }
         summary = `Scheduled: ${r.title}`
         break
@@ -100,11 +160,17 @@ export async function executeTool(ctx: ToolContext, call: ToolCall): Promise<Too
         break
       }
       case 'list_memories': {
-        z.object({}).strict().parse(args)
+        const { query, offset } = z.object({
+          query: z.string().trim().min(1).max(200).optional(),
+          offset: z.number().int().min(0).max(2_147_483_647).default(0),
+        }).strict().parse(args)
         memoryRevision = await getMemoryRevision(ctx.agentId, ctx.endUserId)
-        result = (await db.select({ id: memories.id, fact: memories.fact }).from(memories)
-          .where(and(eq(memories.agentId, ctx.agentId), eq(memories.endUserId, ctx.endUserId)))
-          .orderBy(desc(memories.updatedAt)).limit(20)).map(m => ({ ...m, fact: m.fact.slice(0, 500) }))
+        const rows = await db.select({ id: memories.id, fact: memories.fact }).from(memories)
+          .where(and(eq(memories.agentId, ctx.agentId), eq(memories.endUserId, ctx.endUserId),
+            query ? sql`strpos(lower(${memories.fact}), lower(${query})) > 0` : undefined))
+          .orderBy(desc(memories.updatedAt), desc(memories.id)).offset(offset).limit(21)
+        nextOffset = rows.length > 20 ? offset + 20 : null
+        result = rows.slice(0, 20).map(m => ({ ...m, fact: m.fact.slice(0, 500) }))
         summary = 'Checked your remembered facts'
         break
       }
@@ -129,7 +195,7 @@ export async function executeTool(ctx: ToolContext, call: ToolCall): Promise<Too
       }
       default: throw new Error('Unknown or disabled tool')
     }
-    return { content: JSON.stringify({ ok: true, result }), action: { name: call.name, status: 'ok', summary }, ...(citations ? { citations } : {}), ...(memoryRevision !== undefined ? { memoryRevision } : {}) }
+    return { content: JSON.stringify({ ok: true, result, nextOffset }), action: { name: call.name, status: 'ok', summary }, ...(citations ? { citations } : {}), ...(memoryRevision !== undefined ? { memoryRevision } : {}) }
   } catch (error) {
     // Never leak DB/provider internals or credentials into a tool result.
     const message = error instanceof z.ZodError ? error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ')

@@ -21,7 +21,7 @@ openaiRoute.use('*', orgAuth)
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
-function oaiError(message: string, status: 400 | 401 | 403 | 404 | 429, code: string) {
+function oaiError(message: string, status: 400 | 401 | 403 | 404 | 409 | 429, code: string) {
   return { _status: status, body: { error: { message, type: 'invalid_request_error', code } } }
 }
 
@@ -50,6 +50,7 @@ const oaiBodySchema = z
     model: z.string().min(1),
     messages: z.array(oaiMessageSchema).min(1),
     stream: z.boolean().optional(),
+    conversationId: z.string().uuid().optional(),
     user: z.string().min(1).optional(),
     timezone: z.string().max(100).optional(),
     max_tokens: z.number().int().positive().max(32_000).optional(),
@@ -145,12 +146,18 @@ openaiRoute.post('/v1/chat/completions', async (c) => {
   // provider backs the agent.
   // `max_completion_tokens` is the modern OpenAI field; accept it as an alias.
   const maxTokens = body.max_tokens ?? body.max_completion_tokens
+  const requestKey = c.req.header('idempotency-key')?.trim()
+  if (requestKey && requestKey.length > 200) return c.json({error:{message:'Idempotency-Key is too long',type:'invalid_request_error'}},400)
   const input: ChatTurnInput = {
     agent,
     endUserId,
     message,
     timezone: body.timezone,
+    // Keep client-owned history, but bind actions and confirmations to the
+    // private conversation validated by the same ownership checks as native chat.
+    conversationId: body.conversationId,
     historyOverride,
+    ...(requestKey ? {requestKey:`openai:${requestKey}`} : {}),
     ...(maxTokens ? { maxTokens } : {}),
     ...(body.temperature !== undefined ? { temperature: body.temperature } : {}),
   }
@@ -162,7 +169,7 @@ openaiRoute.post('/v1/chat/completions', async (c) => {
     prepared = await prepareChatTurn(input)
   } catch (err) {
     if (err instanceof ChatError) {
-      const e = oaiError(err.message, err.status as 400 | 403 | 404 | 429, 'invalid_request')
+      const e = oaiError(err.message, err.status as 400 | 403 | 404 | 409 | 429, 'invalid_request')
       return c.json(e.body, e._status)
     }
     throw err

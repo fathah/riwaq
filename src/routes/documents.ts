@@ -1,18 +1,22 @@
+import { logError } from '../lib/log-error'
 import { Hono } from 'hono'
 import type { Context } from 'hono'
-import { and, asc, desc, eq } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray, isNull, or } from 'drizzle-orm'
 import { db } from '../db/client'
 import { chunks, documents, knowledgeBases } from '../db/schema'
 import { orgAuth } from '../middleware/auth'
 import { getAgentInOrg, getKbInOrg } from '../db/guards'
 import { parseToText } from '../lib/parse'
 import { enqueueIngest, type IngestPayload } from '../lib/queue'
-import { markIngestFailed } from '../services/ingest'
+import { EmptyDocumentError, markIngestFailed, searchableChunks } from '../services/ingest'
 import { env } from '../env'
 import type { AppEnv } from '../types'
-import { assertStorageQuota, QuotaExceededError } from '../services/usage'
+import { assertStorageQuota, lockOrganizationStorage, QuotaExceededError } from '../services/usage'
 import { isUuid } from '../lib/uuid'
 import { pageParams } from '../lib/pagination'
+import { assertKnowledgeAccess, knowledgeCustomer } from '../lib/knowledge-access'
+import { ingestionJobs } from '../db/ingestion-schema'
+import { encryptSecret, encryptionEnabled } from '../lib/crypto'
 
 export const documentsRoute = new Hono<AppEnv>()
 documentsRoute.use('*', orgAuth)
@@ -28,6 +32,24 @@ const MAX_UPLOAD_BYTES = Math.min(
 )
 const MAX_TEXT_CHARS = 5_000_000 // ~5 MB of extracted text
 const MAX_NAME_LEN = 300
+
+function accessibleKbIds(orgId: string, customer: string | undefined, write = false) {
+  return db.select({ id: knowledgeBases.id }).from(knowledgeBases).where(and(
+    eq(knowledgeBases.orgId, orgId),
+    customer === undefined ? undefined : write ? eq(knowledgeBases.endUserId, customer)
+      : or(isNull(knowledgeBases.endUserId), eq(knowledgeBases.endUserId, customer)),
+  ))
+}
+
+// Customers can monitor their own uploads. Business documents, including
+// quarantined learned answers, must pass the same ready check as chat search.
+function readableDocuments(kb: typeof knowledgeBases.$inferSelect, customer: string | undefined) {
+  return and(
+    eq(documents.knowledgeBaseId, kb.id),
+    inArray(documents.knowledgeBaseId, accessibleKbIds(kb.orgId, customer)),
+    customer !== undefined && kb.endUserId === null ? eq(documents.status, 'ready') : undefined,
+  )
+}
 
 class UploadTooLarge extends Error {}
 
@@ -51,25 +73,35 @@ export async function createAndIngest(
   source: 'file' | 'text',
   text: string,
   enqueue: (payload: IngestPayload) => Promise<void> = enqueueIngest,
+  customer?: string,
 ) {
-  await assertStorageQuota(orgId, text.length)
-  const [doc] = await db
-    .insert(documents)
-    .values({ knowledgeBaseId: kbId, name, source, status: 'processing' })
-    .returning({ id: documents.id, status: documents.status, name: documents.name })
+  const reservation = Math.max(text.length, searchableChunks(text).reduce((total, piece) => total + piece.length, 0))
+  const doc = await db.transaction(async tx => {
+    await lockOrganizationStorage(orgId, tx)
+    const [kb] = await tx.select().from(knowledgeBases)
+      .where(and(eq(knowledgeBases.id, kbId), eq(knowledgeBases.orgId, orgId))).limit(1).for('share')
+    if (!kb) throw new Error('knowledge base not found in organization')
+    assertKnowledgeAccess(kb, customer, true)
+    await assertStorageQuota(orgId, reservation, tx)
+    const [row] = await tx.insert(documents)
+      .values({ knowledgeBaseId: kbId, name, source, status: 'processing', storageChars: reservation })
+      .returning({ id: documents.id, status: documents.status, name: documents.name })
+    await tx.insert(ingestionJobs).values({ documentId: row!.id, knowledgeBaseId: kbId,
+      sourceText: encryptSecret(JSON.stringify(text)), sourceEncrypted: encryptionEnabled() })
+    return row!
+  })
 
-  // Durable enqueue (survives restart) when a queue is configured; otherwise runs
-  // in-process. Awaited so the job is safely queued before we return 202.
+  // The source is already committed in PostgreSQL. Redis is only a wakeup;
+  // periodic outbox processing also recovers an absent or lost queue entry.
   try {
     await enqueue({ documentId: doc!.id, knowledgeBaseId: kbId, text })
   } catch (err) {
-    // The source text only lives in the queued payload. If queueing fails, make
-    // the failure visible immediately instead of leaving an impossible-to-resume
-    // document in `processing` forever.
+    // Preserve the existing immediate 503/error contract while retaining the
+    // accepted source for the outbox's automatic or operator-triggered retry.
     await markIngestFailed(doc!.id).catch((markErr) => {
-      console.error(`[ingest] failed to mark unqueued document ${doc!.id} as error`, markErr)
+      logError('ingestion.mark_failed', markErr, { resourceId: doc!.id })
     })
-    console.error(`[ingest] failed to enqueue document ${doc!.id}`, err)
+    logError('ingestion.enqueue_failed', err, { resourceId: doc!.id })
     throw new IngestQueueUnavailable(doc!.id)
   }
   return doc!
@@ -98,6 +130,7 @@ async function readUpload(c: Context<AppEnv>) {
   // JSON body
   const json = (await c.req.json().catch(() => null)) as { text?: string; name?: string } | null
   if (json && typeof json.text === 'string') {
+    if (json.name !== undefined && typeof json.name !== 'string') return null
     return { name: (json.name || 'text').slice(0, MAX_NAME_LEN), source: 'text' as const, text: capText(json.text) }
   }
   return null
@@ -106,8 +139,10 @@ async function readUpload(c: Context<AppEnv>) {
 // Upload into a specific KB.
 documentsRoute.post('/knowledge-bases/:kbId/documents', async (c) => {
   const orgId = c.get('orgId')
+  const customer = knowledgeCustomer(c)
   const kb = await getKbInOrg(c.req.param('kbId'), orgId)
   if (!kb) return c.json({ error: 'knowledge base not found' }, 404)
+  assertKnowledgeAccess(kb, customer, true)
 
   let upload
   try {
@@ -120,11 +155,12 @@ documentsRoute.post('/knowledge-bases/:kbId/documents', async (c) => {
 
   let doc
   try {
-    doc = await createAndIngest(orgId, kb.id, upload.name, upload.source, upload.text)
+    doc = await createAndIngest(orgId, kb.id, upload.name, upload.source, upload.text, undefined, customer)
   } catch (err) {
+    if (err instanceof EmptyDocumentError) return c.json({ error: err.message }, 422)
     if (err instanceof QuotaExceededError) return c.json({ error: err.message }, 429)
     if (err instanceof IngestQueueUnavailable) {
-      return c.json({ error: 'indexing service is unavailable; the document was marked as failed' }, 503)
+      return c.json({ error: 'indexing wakeup is unavailable; source is saved for automatic retry', documentId: err.documentId, recovery: 'pending' }, 503)
     }
     throw err
   }
@@ -134,6 +170,7 @@ documentsRoute.post('/knowledge-bases/:kbId/documents', async (c) => {
 // Convenience: upload into the agent's private (default) KB.
 documentsRoute.post('/agents/:id/documents', async (c) => {
   const orgId = c.get('orgId')
+  if (knowledgeCustomer(c) !== undefined) return c.json({ error: 'organization operator access required for agent-wide uploads' }, 403)
   const agent = await getAgentInOrg(c.req.param('id'), orgId)
   if (!agent) return c.json({ error: 'agent not found' }, 404)
 
@@ -159,9 +196,10 @@ documentsRoute.post('/agents/:id/documents', async (c) => {
   try {
     doc = await createAndIngest(orgId, defaultKb.id, upload.name, upload.source, upload.text)
   } catch (err) {
+    if (err instanceof EmptyDocumentError) return c.json({ error: err.message }, 422)
     if (err instanceof QuotaExceededError) return c.json({ error: err.message }, 429)
     if (err instanceof IngestQueueUnavailable) {
-      return c.json({ error: 'indexing service is unavailable; the document was marked as failed' }, 503)
+      return c.json({ error: 'indexing wakeup is unavailable; source is saved for automatic retry', documentId: err.documentId, recovery: 'pending' }, 503)
     }
     throw err
   }
@@ -171,14 +209,16 @@ documentsRoute.post('/agents/:id/documents', async (c) => {
 // List documents in a KB (paginated, newest first).
 documentsRoute.get('/knowledge-bases/:kbId/documents', async (c) => {
   const orgId = c.get('orgId')
+  const customer = knowledgeCustomer(c)
   const kb = await getKbInOrg(c.req.param('kbId'), orgId)
   if (!kb) return c.json({ error: 'knowledge base not found' }, 404)
+  assertKnowledgeAccess(kb, customer)
 
   const { limit, offset } = pageParams((n) => c.req.query(n))
   const rows = await db
     .select()
     .from(documents)
-    .where(eq(documents.knowledgeBaseId, kb.id))
+    .where(readableDocuments(kb, customer))
     .orderBy(desc(documents.createdAt))
     .limit(limit)
     .offset(offset)
@@ -189,8 +229,10 @@ documentsRoute.get('/knowledge-bases/:kbId/documents', async (c) => {
 // vectors are intentionally excluded; callers only need the indexed knowledge.
 documentsRoute.get('/knowledge-bases/:kbId/documents/:docId', async (c) => {
   const orgId = c.get('orgId')
+  const customer = knowledgeCustomer(c)
   const kb = await getKbInOrg(c.req.param('kbId'), orgId)
   if (!kb) return c.json({ error: 'knowledge base not found' }, 404)
+  assertKnowledgeAccess(kb, customer)
 
   const docId = c.req.param('docId')
   if (!isUuid(docId)) return c.json({ error: 'document not found' }, 404)
@@ -198,7 +240,7 @@ documentsRoute.get('/knowledge-bases/:kbId/documents/:docId', async (c) => {
   const [document] = await db
     .select()
     .from(documents)
-    .where(and(eq(documents.id, docId), eq(documents.knowledgeBaseId, kb.id)))
+    .where(and(eq(documents.id, docId), readableDocuments(kb, customer)))
     .limit(1)
   if (!document) return c.json({ error: 'document not found' }, 404)
 
@@ -211,7 +253,8 @@ documentsRoute.get('/knowledge-bases/:kbId/documents/:docId', async (c) => {
       createdAt: chunks.createdAt,
     })
     .from(chunks)
-    .where(and(eq(chunks.documentId, document.id), eq(chunks.knowledgeBaseId, kb.id)))
+    .innerJoin(documents, and(eq(documents.id, chunks.documentId), eq(documents.knowledgeBaseId, chunks.knowledgeBaseId)))
+    .where(and(eq(chunks.documentId, document.id), readableDocuments(kb, customer)))
     .orderBy(asc(chunks.createdAt), asc(chunks.id))
     .limit(limit + 1)
     .offset(offset)
@@ -226,16 +269,22 @@ documentsRoute.get('/knowledge-bases/:kbId/documents/:docId', async (c) => {
 // Delete a document (cascades to its chunks).
 documentsRoute.delete('/knowledge-bases/:kbId/documents/:docId', async (c) => {
   const orgId = c.get('orgId')
+  const customer = knowledgeCustomer(c)
   const kb = await getKbInOrg(c.req.param('kbId'), orgId)
   if (!kb) return c.json({ error: 'knowledge base not found' }, 404)
+  assertKnowledgeAccess(kb, customer, true)
 
   const docId = c.req.param('docId')
   if (!isUuid(docId)) return c.json({ error: 'document not found' }, 404)
 
-  const deleted = await db
-    .delete(documents)
-    .where(and(eq(documents.id, docId), eq(documents.knowledgeBaseId, kb.id)))
-    .returning({ id: documents.id })
+  const deleted = await db.transaction(async tx => {
+    // Serialize with approval and indexing before locking a document and its
+    // linked answer. The FK update reopens review in the same transaction.
+    await lockOrganizationStorage(orgId, tx)
+    return tx.delete(documents)
+      .where(and(eq(documents.id, docId), eq(documents.knowledgeBaseId, kb.id), inArray(documents.knowledgeBaseId, accessibleKbIds(orgId, customer, true))))
+      .returning({ id: documents.id })
+  })
   if (deleted.length === 0) return c.json({ error: 'document not found' }, 404)
   return c.json({ ok: true })
 })

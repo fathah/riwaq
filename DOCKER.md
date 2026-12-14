@@ -131,13 +131,13 @@ Create an environment file whose `DATABASE_URL` and `REDIS_URL` point to service
 are reachable from the container, then run:
 
 ```bash
-docker pull ghcr.io/fathah/rewaq:latest
+docker pull ghcr.io/fathah/riwaq:latest
 docker run -d \
-  --name rewaq \
+  --name riwaq \
   --restart unless-stopped \
   --env-file .env.production \
   -p 3000:3000 \
-  ghcr.io/fathah/rewaq:latest
+  ghcr.io/fathah/riwaq:latest
 ```
 
 Do not use `localhost` in `DATABASE_URL` or `REDIS_URL` unless those services run inside
@@ -146,8 +146,8 @@ the same container. Use the managed service hostname or a Docker network service
 ## Build the image locally
 
 ```bash
-docker build -t rewaq:local .
-docker build -t rewaq-web:local ./web
+docker build -t riwaq:local .
+docker build -t riwaq-web:local ./web
 ```
 
 Both images run as non-root users. The API listens on port 3000 and runs database
@@ -159,12 +159,12 @@ migrations before accepting traffic; the dashboard listens on port 3001.
 builds Linux AMD64 and ARM64 API and dashboard images. Each image receives `latest`,
 `release`, and `release-<short-commit-sha>` tags:
 
-- `ghcr.io/fathah/rewaq:latest`
-- `ghcr.io/fathah/rewaq:release`
-- `ghcr.io/fathah/rewaq:release-<short-commit-sha>`
-- `ghcr.io/fathah/rewaq-web:latest`
-- `ghcr.io/fathah/rewaq-web:release`
-- `ghcr.io/fathah/rewaq-web:release-<short-commit-sha>`
+- `ghcr.io/fathah/riwaq:latest`
+- `ghcr.io/fathah/riwaq:release`
+- `ghcr.io/fathah/riwaq:release-<short-commit-sha>`
+- `ghcr.io/fathah/riwaq-web:latest`
+- `ghcr.io/fathah/riwaq-web:release`
+- `ghcr.io/fathah/riwaq-web:release-<short-commit-sha>`
 
 The workflow authenticates with GitHub's built-in `GITHUB_TOKEN`; no registry password
 secret is required. The workflow grants only `contents: read` and `packages: write`.
@@ -175,8 +175,8 @@ authenticate first with a classic personal access token that has `read:packages`
 
 ```bash
 echo "$GHCR_TOKEN" | docker login ghcr.io -u fathah --password-stdin
-docker pull ghcr.io/fathah/rewaq:latest
-docker pull ghcr.io/fathah/rewaq-web:latest
+docker pull ghcr.io/fathah/riwaq:latest
+docker pull ghcr.io/fathah/riwaq-web:latest
 ```
 
 To publish a release, merge or push the desired commit to `release`, then verify the

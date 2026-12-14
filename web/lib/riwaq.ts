@@ -98,6 +98,7 @@ export type KnowledgeBase = {
   name: string
   isDefault: boolean
   agentId: string | null
+  endUserId: string | null
   createdAt: string
 }
 
@@ -105,7 +106,7 @@ export type KnowledgeDocument = {
   id: string
   knowledgeBaseId: string
   name: string
-  source: 'file' | 'text'
+  source: 'file' | 'text' | 'learned'
   status: 'processing' | 'ready' | 'error'
   createdAt: string
 }
@@ -410,12 +411,24 @@ export async function chatWithAgent(agentId: string, input: { message: string; c
   })
 }
 
-export async function ratePlaygroundMessage(messageId: string, rating: 'up' | 'down') {
+export type PlaygroundFeedback = {
+  ok: true
+  correction?: {
+    text: string
+    source: 'knowledge' | 'customer'
+    documentName?: string
+    documentId?: string
+    chunkId?: string
+  } | null
+}
+
+export async function ratePlaygroundMessage(messageId: string, rating: 'up' | 'down', correction?: string | null) {
   const selectedOrganizationId = await getSelectedOrganizationId()
   const organizationId = selectedOrganizationId ?? (await getOrganization()).id
-  return organizationAdminRequest<{ ok: true }>(organizationId, `/messages/${encodeURIComponent(messageId)}/feedback`, {
+  return organizationAdminRequest<PlaygroundFeedback>(organizationId, `/messages/${encodeURIComponent(messageId)}/feedback`, {
     method: 'POST',
-    body: JSON.stringify({ rating }),
+    body: JSON.stringify({ rating, correction }),
+    signal: AbortSignal.timeout(90_000),
   })
 }
 
@@ -540,4 +553,49 @@ export function createManagedOrganization(name: string) {
 
 export function renameManagedOrganization(id: string, name: string) {
   return adminRequest<{ id: string; name: string; createdAt: string }>(`/admin/organizations/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) })
+}
+
+export type EvaluationCase = { question: string; expectedAnswer: string }
+export type EvaluationSet = { id: string; name: string; createdAt: string; cases: EvaluationCase[] }
+export type EvaluationRun = {
+  id: string
+  setId: string
+  createdAt: string
+  provider: string
+  model: string
+  status: 'completed' | 'partial' | 'failed'
+  total: number
+  passed: number
+  score: number | null
+  usage: { inputTokens: number; outputTokens: number }
+  usageEstimated: boolean
+  results: Array<EvaluationCase & {
+    answer: string
+    grounded: boolean
+    passed: boolean
+    reason: string
+    documentIds: string[]
+    error: boolean
+  }>
+}
+
+const evaluationSetsPath = (agentId: string) => `/agents/${encodeURIComponent(agentId)}/evaluations/sets`
+const evaluationRunsPath = (agentId: string, setId: string) => `${evaluationSetsPath(agentId)}/${encodeURIComponent(setId)}/runs`
+
+export function getEvaluationSets(agentId: string, offset: number, limit: number) {
+  return request<EvaluationSet[]>(`${evaluationSetsPath(agentId)}?limit=${limit}&offset=${offset}`)
+}
+
+export function getEvaluationRuns(agentId: string, setId: string, offset: number, limit: number) {
+  return request<EvaluationRun[]>(`${evaluationRunsPath(agentId, setId)}?limit=${limit}&offset=${offset}`)
+}
+
+export function createEvaluationSet(agentId: string, input: { name: string; cases: EvaluationCase[]; confirmApproved: true }) {
+  return request<EvaluationSet>(evaluationSetsPath(agentId), { method: 'POST', body: JSON.stringify(input) })
+}
+
+export function runEvaluationSet(agentId: string, setId: string, confirmUsage: true) {
+  return request<EvaluationRun>(evaluationRunsPath(agentId, setId), {
+    method: 'POST', body: JSON.stringify({ confirmUsage }), signal: AbortSignal.timeout(120_000),
+  })
 }

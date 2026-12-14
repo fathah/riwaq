@@ -1,18 +1,20 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { and, eq } from 'drizzle-orm'
-import { db } from '../db/client'
-import { agents, conversations, messages } from '../db/schema'
 import { orgAuth } from '../middleware/auth'
 import { isUuid } from '../lib/uuid'
 import { verifyEndUserToken } from '../lib/end-user-token'
 import { isProd } from '../env'
 import { captureUpvote, retractUpvote } from '../services/learning'
+import { checkFeedback, getCorrection, saveFeedback } from '../services/corrections'
 import type { AppEnv } from '../types'
 
 export const feedbackRoute = new Hono<AppEnv>()
 feedbackRoute.use('*', orgAuth)
-const schema = z.object({ rating: z.enum(['up', 'down']) })
+const schema = z.discriminatedUnion('rating', [
+  z.object({ rating: z.literal('up'), correction: z.undefined().optional() }),
+  z.object({ rating: z.literal('down'), correction: z.string().trim().min(1).max(2000)
+    .refine(text => !text.includes('\0')).nullable().optional() }),
+])
 
 feedbackRoute.post('/messages/:id/feedback', async (c) => {
   const orgId = c.get('orgId')
@@ -33,34 +35,23 @@ feedbackRoute.post('/messages/:id/feedback', async (c) => {
     return c.json({ error: 'X-End-User-Token is required in production' }, 401)
   }
 
-  const [row] = await db.select({
-    id: messages.id, content: messages.content, conversationId: messages.conversationId,
-    replyToMessageId: messages.replyToMessageId, completed: messages.completed,
-    agentId: conversations.agentId, endUserId: conversations.endUserId,
-  }).from(messages)
-    .innerJoin(conversations, eq(conversations.id, messages.conversationId))
-    .innerJoin(agents, eq(agents.id, conversations.agentId))
-    .where(and(eq(messages.id, messageId), eq(agents.orgId, orgId), eq(messages.role, 'assistant'),
-      ...(endUserId ? [eq(conversations.endUserId, endUserId)] : [])))
-    .limit(1)
+  const { row, checkRevision } = await saveFeedback({ orgId, endUserId, messageId, ...parsed.data })
   if (!row) return c.json({ error: 'message not found' }, 404)
   if (!row.completed) return c.json({ error: 'feedback requires a completed answer' }, 409)
+  if (parsed.data.correction !== undefined && !row.queryKey)
+    return c.json({ error: 'corrections require a private interactive answer with a linked question' }, 409)
 
-  await db.update(messages).set({ feedback: parsed.data.rating }).where(eq(messages.id, messageId))
   if (parsed.data.rating === 'down') {
     await retractUpvote(row.agentId, row.endUserId, row.id)
-  } else if (row.replyToMessageId) {
-    // A persisted turn link is reliable even when concurrent messages share a
-    // timestamp. Legacy answers lacking a link remain rateable but are not learned.
-    const [question] = await db.select({ content: messages.content }).from(messages)
-      .where(and(eq(messages.id, row.replyToMessageId), eq(messages.conversationId, row.conversationId),
-        eq(messages.role, 'user'))).limit(1)
-    if (question) {
-      // Await capture so clients can retry a failed write. The vote operation is
-      // idempotent; a crash after feedback but before capture is repairable.
-      await captureUpvote({ orgId, agentId: row.agentId, endUserId: row.endUserId,
-        question: question.content, answer: row.content, messageId: row.id })
+    if (row.queryKey) {
+      if (checkRevision) await checkFeedback(orgId, row, checkRevision)
+      return c.json({ ok: true, correction: await getCorrection(row.agentId, row.endUserId, row.queryKey, row.id) })
     }
+  } else if (row.question) {
+    // Only the original assistant text and its explicitly linked question can
+    // enter review. A customer's private correction never becomes a candidate.
+    await captureUpvote({ orgId, agentId: row.agentId, endUserId: row.endUserId,
+      question: row.question, answer: row.answer, messageId: row.id })
   }
   return c.json({ ok: true })
 })

@@ -240,7 +240,7 @@ export async function complete(opts: CallOpts): Promise<LLMResult> {
       inputTokens: res.usage?.prompt_tokens ?? estimatedInput(opts),
       outputTokens: res.usage?.completion_tokens ?? estimateTokens(JSON.stringify(res.choices[0]?.message ?? '')),
       usageEstimated: !res.usage,
-      toolCalls: res.choices[0]?.message?.tool_calls?.map(t => ({ id: t.id, name: t.function.name, arguments: t.function.arguments })),
+      toolCalls: res.choices[0]?.message?.tool_calls?.flatMap(t => 'function' in t ? [{ id: t.id, name: t.function.name, arguments: t.function.arguments }] : []),
       finishReason: normalizeOpenAIFinish(res.choices[0]?.finish_reason),
     }
   }

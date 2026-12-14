@@ -1,8 +1,10 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
+import { Suspense } from 'react'
 import { AgentWorkspaceNavigation, WorkspacePagination } from '../../../../../components/agent-workspace-navigation'
 import { LearningReviewCard, WorkspaceRefresh } from '../../../../../components/learning-review'
-import { getAgent, getLearnedAnswers, getLearningReport, RiwaqApiError } from '../../../../../lib/riwaq'
+import { Evaluations } from '../../../../../components/evaluations'
+import { getAgent, getEvaluationRuns, getEvaluationSets, getLearnedAnswers, getLearningReport, RiwaqApiError } from '../../../../../lib/riwaq'
 import type { LearningStatus } from '../../../../../lib/riwaq'
 
 const statuses: Array<{ value: LearningStatus | 'all'; label: string }> = [
@@ -10,16 +12,41 @@ const statuses: Array<{ value: LearningStatus | 'all'; label: string }> = [
   { value: 'approved', label: 'Published' }, { value: 'rejected', label: 'Rejected' }, { value: 'all', label: 'All' },
 ]
 const pageSize = 50
+type EvaluationQuery = { setId?: string; setsPage?: string; runsPage?: string }
+
+function pageNumber(value?: string) {
+  const n = Number(value)
+  return Number.isSafeInteger(n) && n > 0 ? Math.min(n, 20_000) : 1
+}
+
+async function EvaluationSection({ agentId, query }: { agentId: string; query: EvaluationQuery }) {
+  const size = 10
+  const setsPage = pageNumber(query.setsPage)
+  const runsPage = pageNumber(query.runsPage)
+  try {
+    const sets = await getEvaluationSets(agentId, (setsPage - 1) * size, size + 1)
+    const visible = sets.slice(0, size)
+    const selected = visible.find(set => set.id === query.setId) ?? visible[0]
+    const runs = selected ? await getEvaluationRuns(agentId, selected.id, (runsPage - 1) * size, size + 1) : []
+    return <Evaluations key={selected?.id ?? 'empty'} agentId={agentId} sets={visible} selected={selected}
+      runs={runs.slice(0, size)} setsPage={setsPage} runsPage={runsPage} moreSets={sets.length > size} moreRuns={runs.length > size} />
+  } catch {
+    return <section className="learning-review-card learning-review-content evaluation-panel" id="evaluations">
+      <h3>Answer evaluations</h3>
+      <p className="inline-error" role="alert">Could not load evaluations. Refresh to try again.</p>
+      <WorkspaceRefresh />
+    </section>
+  }
+}
 
 export default async function LearningPage({ params, searchParams }: {
   params: Promise<{ agentId: string }>
-  searchParams: Promise<{ status?: string; page?: string }>
+  searchParams: Promise<{ status?: string; page?: string } & EvaluationQuery>
 }) {
   const { agentId } = await params
   const query = await searchParams
   const status = statuses.find((entry) => entry.value === query.status)?.value ?? 'pending'
-  const parsedPage = Number(query.page || '1')
-  const page = Number.isSafeInteger(parsedPage) && parsedPage > 0 ? Math.min(parsedPage, 20_000) : 1
+  const page = pageNumber(query.page)
   let agent, candidates, report
   try {
     agent = await getAgent(agentId)
@@ -43,6 +70,9 @@ export default async function LearningPage({ params, searchParams }: {
         <article><span>Retrieval coverage</span><strong>{coverage.coverageRate === null ? '—' : `${Math.round(coverage.coverageRate * 100)}%`}</strong><small>{coverage.covered} of {coverage.totalQuestions} questions matched knowledge</small></article>
       </section>
       <p className="workspace-note">Retrieval coverage measures relevant knowledge matches. Review and test answers to assess correctness. Endorsements alone never publish knowledge.</p>
+      <Suspense fallback={<p className="workspace-note evaluation-panel" role="status">Loading evaluations…</p>}>
+        <EvaluationSection agentId={agentId} query={query} />
+      </Suspense>
       {report.gaps.length > 0 && (
         <details className="knowledge-gap-panel"><summary>Topics that need more knowledge <span>{report.gaps.length}</span></summary><ul>{report.gaps.map((gap) => <li key={gap.topic}><strong>{gap.topic}</strong><span>{gap.count} {gap.count === 1 ? 'question' : 'questions'} with weak matches</span></li>)}</ul></details>
       )}

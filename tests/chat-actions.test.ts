@@ -7,10 +7,11 @@ vi.mock('../src/services/learn', () => ({ processLearn: mock.processLearn }))
 const { app } = await import('../src/index')
 const { migrate } = await import('../src/db/migrate')
 const { db, sql } = await import('../src/db/client')
-const { agents, messages, reminders, memories, organizations } = await import('../src/db/schema')
+const { agents, messages, reminders, memories, organizations, endUsers } = await import('../src/db/schema')
 const { prepareChatTurn, runPrepared, streamPrepared } = await import('../src/services/chat')
 const { processPendingLearningJob } = await import('../src/services/learning-jobs')
 const { executeTool } = await import('../src/services/tools')
+const { claimToolRequest, saveToolRound } = await import('../src/services/tool-journal')
 const { createMemory, forgetUserMemories } = await import('../src/services/memory')
 
 async function api(method: string, path: string, key: string, body?: unknown) {
@@ -98,6 +99,28 @@ it('does not execute tools after the caller aborts', async () => {
   })
   await expect(runPrepared(await prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'Remember blue' }), { signal: controller.signal })).rejects.toThrow('cancelled')
   expect(await db.select().from(memories).where(eq(memories.agentId, a.agent.id))).toHaveLength(0)
+  expect(await sql`SELECT * FROM agent_tool_runs WHERE agent_id = ${a.agent.id}`).toHaveLength(0)
+})
+
+it('only lets the current unexpired request owner save a model round for replay', async () => {
+  const { agent } = await setup('chat-round-ownership')
+  const ctx = { agentId: agent.id, orgId: agent.orgId, endUserId: 'alice', sourceTurnId: 'turn', requestKey: 'http:retry', timezone: 'UTC' }
+  const save = (token: string, id: string) => saveToolRound(ctx, 0, 0, '', [{ id, name: 'current_time', arguments: '{}' }], token)
+  const first = await claimToolRequest(ctx)
+  try {
+    await sql`UPDATE agent_tool_requests SET lease_until = now() - interval '1 second' WHERE lease_token = ${first.token}`
+    await expect(save(first.token, 'expired')).rejects.toThrow('Request lease lost')
+    const retry = await claimToolRequest(ctx)
+    try {
+      await expect(save(first.token, 'stale')).rejects.toThrow('Request lease lost')
+      await first.release()
+      expect(await save(retry.token, 'current')).toMatchObject([{ call_id: 'current' }])
+    } finally {
+      await retry.release()
+    }
+  } finally {
+    await first.release()
+  }
 })
 
 it('enforces tool ownership and validation instead of trusting model-provided IDs or dates', async () => {
@@ -111,6 +134,64 @@ it('enforces tool ownership and validation instead of trusting model-provided ID
   expect(missingTime.action.status).toBe('error')
   const forgedScope = await executeTool(ctx, { id: 'z', name: 'remember_fact', arguments: '{"fact":"test","endUserId":"bob"}' })
   expect(forgedScope.action.status).toBe('error')
+})
+
+it('keeps private memories, reminders, and timezone out of group turns even if the model requests them', async () => {
+  const a = await setup('group-personal-state')
+  await prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'Private hello', timezone: 'Asia/Dubai' })
+  const privateFact = 'Private-only sentinel: Alice has a confidential medical appointment'
+  await createMemory({ agentId: a.agent.id, endUserId: 'alice', fact: privateFact })
+  const prepared = await prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'What do you remember about me?',
+    timezone: 'Europe/London', visibility: 'group', requestKey: 'public-event' })
+  expect(prepared.system).not.toContain(privateFact)
+  expect(prepared.system).not.toContain('Asia/Dubai')
+  expect(prepared.toolContext).toMatchObject({ timezone: 'UTC', visibility: 'group', requestKey: 'group:public-event' })
+  const [user] = await db.select().from(endUsers).where(eq(endUsers.orgId, a.agent.orgId))
+  expect(user!.timezone).toBe('Asia/Dubai')
+  mock.complete.mockResolvedValueOnce({ ...answer(''), finishReason: 'tool_use', toolCalls: [
+    { id: 'private-read', name: 'list_memories', arguments: '{}' },
+    { id: 'private-reminders', name: 'list_reminders', arguments: '{}' },
+    { id: 'private-write', name: 'remember_fact', arguments: '{"fact":"Group statement"}' },
+  ] }).mockResolvedValueOnce(answer('Please continue in a private chat for personal information.'))
+  await expect(runPrepared(prepared)).rejects.toThrow('Agent requested an unavailable tool')
+  expect(mock.complete.mock.calls[0]![0].tools.map((tool: any) => tool.name)).toEqual(['current_time', 'search_knowledge'])
+  expect(await sql`SELECT * FROM agent_tool_runs WHERE agent_id = ${a.agent.id}`).toHaveLength(0)
+  const forbidden = await executeTool(prepared.toolContext!, { id: 'direct', name: 'list_memories', arguments: '{}' })
+  expect(forbidden.action.status).toBe('error')
+  const result = await runPrepared(await prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'What do you remember about me?',
+    visibility: 'group', requestKey: 'public-event' }))
+  expect(JSON.stringify(mock.complete.mock.calls[1]![0].messages)).not.toContain(privateFact)
+  expect(await db.select().from(memories).where(eq(memories.agentId, a.agent.id))).toHaveLength(1)
+  const [job] = await sql`SELECT payload FROM learning_jobs WHERE message_id = ${result.messageId}`
+  expect(job!.payload).toMatchObject({ skipMemoryExtraction: true, skipReminderExtraction: true, timezone: 'UTC' })
+  expect(job!.payload.memoryRevision).toBeUndefined()
+})
+
+it('rejects resuming private history from a group even for the same canonical customer', async () => {
+  const a = await setup('conversation-visibility')
+  const privateTurn = await prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'A private account detail' })
+  await privateTurn.finalize('Private account answer', 1, 1)
+  await expect(prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'Repeat it to the group',
+    conversationId: privateTurn.conversationId, visibility: 'group' })).rejects.toMatchObject({ status: 403 })
+  const groupTurn = await prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'Group question', visibility: 'group' })
+  await expect(prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'Private question',
+    conversationId: groupTurn.conversationId })).rejects.toMatchObject({ status: 403 })
+})
+
+it('does not replay private saved tool results into group context', async () => {
+  const a = await setup('group-journal-boundary')
+  await sql`INSERT INTO agent_tool_runs (agent_id, end_user_id, request_key, round, position, call_id, name, arguments, result)
+    VALUES (${a.agent.id}, 'alice', 'shared-key', 0, 0, 'private-call', 'list_memories', '{}',
+      '{"content":"PRIVATE SAVED MEMORY","action":{"name":"list_memories","status":"ok","summary":"Private"}}'::jsonb)`
+  mock.complete.mockResolvedValueOnce(answer('Public answer'))
+  await runPrepared(await prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'Hello group', visibility: 'group', requestKey: 'shared-key' }))
+  expect(JSON.stringify(mock.complete.mock.calls[0]![0].messages)).not.toContain('PRIVATE SAVED MEMORY')
+  await sql`INSERT INTO agent_tool_runs (agent_id, end_user_id, request_key, round, position, call_id, name, arguments, result)
+    VALUES (${a.agent.id}, 'alice', 'group:invalid-cache', 0, 0, 'private-call', 'list_memories', '{}',
+      '{"content":"PRIVATE SAVED MEMORY","action":{"name":"list_memories","status":"ok","summary":"Private"}}'::jsonb)`
+  await expect(runPrepared(await prepareChatTurn({ agent: a.agent, endUserId: 'alice', message: 'Hello group', visibility: 'group', requestKey: 'invalid-cache' })))
+    .rejects.toThrow('Saved action is not available')
+  expect(mock.complete).toHaveBeenCalledTimes(1)
 })
 
 it('recovers durable learning after a worker restart and completes only once', async () => {

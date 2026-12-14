@@ -22,14 +22,19 @@ export default async function KnowledgeDocumentPage({ params }: { params: Promis
     <div className="page-content">
       <Link className="back-link" href={`/knowledge/${knowledgeBase.id}`}>← {knowledgeBase.name}</Link>
       <header className="page-header document-page-header">
-        <div><span className="eyebrow">Indexed document</span><h2>{detail.document.name}</h2><p>{chunks.length} searchable {chunks.length === 1 ? 'chunk' : 'chunks'} · {detail.document.source === 'file' ? 'Uploaded file' : 'Pasted text'}</p></div>
+        <div><span className="eyebrow">Knowledge document</span><h2>{detail.document.name}</h2><p>
+          {detail.document.status === 'ready' && <>{chunks.length}{detail.page.hasMore ? '+' : ''} searchable {chunks.length === 1 ? 'chunk' : 'chunks'} · </>}
+          {detail.document.source === 'learned' ? 'Learned answer' : detail.document.source === 'file' ? 'Uploaded file' : 'Pasted text'}
+        </p></div>
         <DeleteKnowledgeDocumentModal document={detail.document} />
       </header>
 
       {detail.document.status === 'processing' ? (
         <section className="knowledge-state"><strong>Indexing in progress</strong><p>Riwaq is extracting, chunking, and embedding this document. Refresh shortly.</p></section>
       ) : detail.document.status === 'error' ? (
-        <section className="knowledge-state knowledge-state-error"><strong>Indexing failed</strong><p>Delete this document and upload it again, or check the API worker logs.</p></section>
+        <section className="knowledge-state knowledge-state-error"><strong>Unavailable for search</strong><p>{detail.document.source === 'learned'
+          ? <Link href={`/agents/${knowledgeBase.agentId}/learning`}>Check this answer in learning review.</Link>
+          : 'Check the indexing job and make sure the file contains searchable text. Run OCR on scanned PDFs before uploading them again.'}</p></section>
       ) : chunks.length === 0 ? (
         <section className="knowledge-state"><strong>No searchable text</strong><p>The document was processed but produced no text chunks.</p></section>
       ) : (

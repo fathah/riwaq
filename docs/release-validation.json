@@ -1,0 +1,254 @@
+{
+  "recordedAt": "2026-11-28T06:51:46.296404+00:00",
+  "validationDate": "2026-11-28",
+  "userTimezone": "Asia/Kolkata",
+  "scope": "Local release candidate validation; no production deployment or live customer messaging",
+  "baseCommit": "81964fd68c326b1a23b0d784eab7ebce24f51411",
+  "uncommittedChanges": true,
+  "runtimeSource": {
+    "files": 123,
+    "sha256": "a493d4f06e53418f215acaa1bcddfbd52ccf8c0ee977403fd7ce343b0b7f143e"
+  },
+  "testBuildInputs": {
+    "files": 173,
+    "sha256": "a0bdf00c301ed10a339d7b13db5c02fc41f82c559d3d9063cb508e899f697d84"
+  },
+  "sourceMatchesValidatedImages": true,
+  "localImages": {
+    "api": {
+      "tag": "riwaq:release-scenarios-20261128",
+      "id": "sha256:1b2590cd77ab26a3f161172aef76354f966ea7a8472faabddda59bfaa0ca0057",
+      "architecture": "arm64"
+    },
+    "dashboard": {
+      "tag": "riwaq-web:release-scenarios-20261128",
+      "id": "sha256:d3429a897195509aaabb368e0fef0d9a38667ce9c70b0875ec8e9453474bca75",
+      "architecture": "arm64"
+    },
+    "tests": {
+      "tag": "riwaq-tests:release-scenarios-20261128",
+      "id": "sha256:1919f204e2124ccbe10d0fad1d2e75c8b6b1c6a4c3c93764cc38e91274769d91",
+      "architecture": "arm64"
+    }
+  },
+  "checks": {
+    "hostFullCheck": {
+      "command": "npm run check",
+      "passed": true,
+      "tests": 374,
+      "files": 44,
+      "log": "full-host-final.log"
+    },
+    "node22CleanFullCheck": {
+      "command": "docker build -f Dockerfile.test; docker run with disposable TEST_DATABASE_URL",
+      "passed": true,
+      "tests": 374,
+      "files": 44,
+      "node": "v22.23.5",
+      "memoryMiB": 1536,
+      "cpus": 2,
+      "log": "full-node22-check.log"
+    },
+    "realWorldJourneys": {
+      "passed": true,
+      "newTests": 44,
+      "areas": {
+        "memory": 4,
+        "reminders": 4,
+        "routing": 4,
+        "nativeAndOpenaiClients": 4,
+        "customerDataAndKnowledge": 4,
+        "businessApiActions": 4,
+        "cronWorkflows": 4,
+        "secrets": 4,
+        "whatsapp": 4,
+        "telegram": 4,
+        "reviewedLearning": 4
+      },
+      "perFileIsolatedDatabases": true,
+      "matrix": "docs/real-world-test-cases.md",
+      "remainingScenarioDatabasesAfterFullRuns": 0
+    },
+    "whatsappRotationRegression": {
+      "passed": true,
+      "preservesOmittedSettings": [
+        "groupsEnabled",
+        "apiVersion",
+        "reminderTemplateLanguage"
+      ],
+      "explicitGroupDisablement": true
+    },
+    "dashboardTypecheck": {
+      "command": "npm run typecheck --prefix web",
+      "passed": true
+    },
+    "productionImageBuilds": {
+      "api": true,
+      "dashboard": true,
+      "logs": [
+        "api-build.log",
+        "web-build.log"
+      ],
+      "dashboardBuild": "clean Docker context excluding local environment files"
+    },
+    "productionDependencyAudits": {
+      "verifiedOn": "2026-11-28",
+      "command": "npm audit --omit=dev",
+      "api": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 0
+      },
+      "dashboard": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 0
+      }
+    },
+    "productionCompose": {
+      "command": "docker compose --env-file /dev/null -f docker-compose.prod.yml config --quiet",
+      "passed": true,
+      "credentials": "dummy fixtures"
+    },
+    "productionStackSmoke": {
+      "readiness": 200,
+      "dashboard": 200,
+      "customerBearer": true,
+      "operatorDenied": 403,
+      "privateKnowledgeBase": 201,
+      "customerSchedules": 200,
+      "protectedMetrics": 200
+    },
+    "runtime": {
+      "node": "v22.23.5",
+      "uid": 1001,
+      "pidOne": [
+        "node",
+        "--import",
+        "tsx",
+        "src/index.ts"
+      ]
+    },
+    "existingMigrationsUnmodified": 23,
+    "manifestLockAgreement": true,
+    "dashboardJsonParses": true,
+    "gitDiffCheck": true
+  },
+  "previousOperationalChecks": {
+    "prometheus": {
+      "verifiedOn": "2026-11-19",
+      "command": "promtool check config /etc/prometheus/prometheus.yml",
+      "passed": true,
+      "alertRules": 8
+    },
+    "shutdownRestart": {
+      "verifiedOn": "2026-11-19",
+      "signal": "SIGTERM",
+      "exitCode": 0,
+      "stopMilliseconds": 262,
+      "restartReadyStatus": 200,
+      "restartMilliseconds": 3445
+    },
+    "backupRestore": {
+      "verifiedOn": "2026-11-19",
+      "format": "PostgreSQL custom",
+      "fixtureOnly": true,
+      "durationMilliseconds": 835,
+      "tables": [
+        "organizations",
+        "agents",
+        "knowledge_bases",
+        "integration_secrets"
+      ],
+      "sourceCounts": [
+        1,
+        1,
+        2,
+        1
+      ],
+      "restoredCounts": [
+        1,
+        1,
+        2,
+        1
+      ],
+      "encryptedSecretRowsRetained": true,
+      "restoredSecretDecrypts": true
+    },
+    "nativeLocalEmbedding": {
+      "verifiedOn": "2026-11-19",
+      "passed": true,
+      "vectors": 3,
+      "dimensions": 384,
+      "relatedSimilarity": 0.5437622380040921,
+      "unrelatedSimilarity": -0.054342005540166154,
+      "coldMilliseconds": 6337,
+      "model": "Xenova/all-MiniLM-L6-v2",
+      "input": "three public fixture sentences"
+    },
+    "pinnedHttpsTls": {
+      "verifiedOn": "2026-11-19",
+      "pinnedPublicTls": true,
+      "status": 200
+    }
+  },
+  "previousValidation": {
+    "recordedAt": "2026-11-19T07:27:22.462267+00:00",
+    "runtimeSource": {
+      "files": 123,
+      "sha256": "a8afe000188575738c6a9e7a6d1061eb0dc7566e6d5a09d4320dda7e12e9a2ea"
+    },
+    "testBuildInputs": {
+      "files": 166,
+      "sha256": "2a0e4ca06e49e12c406f904458526277b38de70f79a7fea10933ca81743ce439"
+    },
+    "localImages": {
+      "api": {
+        "id": "sha256:7b69c061a68ca953dd96f002c2617ac039be73a7819e362c7b602145f79698ac",
+        "architecture": "arm64"
+      },
+      "dashboard": {
+        "id": "sha256:d2f6125c0a5eccb958ac9331664d040713a525e27a8c3711241e2040488c83ca",
+        "architecture": "arm64"
+      },
+      "tests": {
+        "id": "sha256:a21cd0f80b8983070f76501b5b9eea2cc30d5dd94cecd0880ede53a8045f3c5c",
+        "architecture": "arm64"
+      }
+    },
+    "tests": 330,
+    "files": 38,
+    "readinessProbe": {
+      "readiness": 200,
+      "dashboard": 200,
+      "customer_token_only": true,
+      "customer_operator_denial": 403,
+      "private_kb_create": 201,
+      "secret_metadata_only": true,
+      "samples": 100,
+      "concurrency": 10,
+      "readiness_p50_ms": 5.63,
+      "readiness_p95_ms": 12.39
+    }
+  },
+  "logsDirectory": "/private/tmp/riwaq-scenarios-20261128",
+  "limits": [
+    "Readiness latency measures probes only, not model chat latency or a production SLO.",
+    "Live WhatsApp/Telegram accounts, approved templates and customer traffic were not exercised.",
+    "Provider SDK HTTP/SSE fixtures and local embeddings passed; real-model business quality needs deployment-specific evaluations.",
+    "External API providers must enforce resource authorization and honor configured idempotency keys.",
+    "GitHub CI for the eventual immutable release commit, registry publication and production rollout were not performed.",
+    "Local container validation used arm64; the release workflow builds amd64 and arm64 after CI."
+  ],
+  "testInfrastructureCleanup": {
+    "disposableDockerProjectRemoved": true,
+    "fixtureDatabaseVolumesRemoved": true,
+    "productionResourcesChanged": false
+  }
+}

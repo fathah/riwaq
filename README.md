@@ -16,10 +16,16 @@ Provider-agnostic on both sides:
   also speaks **OpenAI** (`/v1/chat/completions`, or `?format=openai`). The output shape
   is identical no matter which provider backs the agent, and stays stable as new
   backends/formats are added.
-- **Channels** — connect a Telegram bot to any agent. Telegram uses the same RAG,
-  per-user memory, analytics, quotas, and learning pipeline as the API and Playground.
+- **Channels** — connect Telegram bots and WhatsApp Cloud API numbers. Private chats
+  use the same routing, customer memory, knowledge, actions and quotas as the API
+  and Playground. Groups use business knowledge and isolated group history.
 
 Docker-first, API-first.
+
+The server includes intent routing, customer-private document knowledge, encrypted
+business API tools, timezone-aware cron workflows, and WhatsApp Cloud API chat and
+groups. See [integration and workflow setup](docs/integrations-and-workflows.md)
+and the [production validation record](docs/production-readiness.md) before rollout.
 
 ---
 
@@ -29,15 +35,15 @@ A business creates an **agent**, uploads **knowledge**, and end-users chat with 
 turn runs one pipeline:
 
 ```
-message ─▶ embed ─▶ KB search + memory recall ─▶ prompt ─▶ model/tool loop ─▶ answer
+message ─▶ intent route ─▶ scoped knowledge/memory when needed ─▶ model/tool loop ─▶ answer
                                                                             │
                                      persist answer + background learning ◀──┘
 ```
 
-After each completed response, background learning extracts durable **memories**,
-clusters the question into a **topic** (powering "most asked"), records retrieval
-similarity for gap detection, and optionally extracts timed commitments into reminders.
-The learning job is committed with the assistant message; its model work runs afterward.
+Riwaq commits a background job with each completed interactive response. Eligible
+private turns can yield durable **memories** and optional timed reminders. Knowledge
+questions feed **topics** and retrieval gap reports. The configured provider handles
+model calls through its API.
 
 Two features build on those signals:
 
@@ -46,7 +52,8 @@ Two features build on those signals:
   confirm sharing before publication into the agent's KB. Votes never publish automatically.
   A learning report separates retrieval coverage from user feedback. See [Self-learning](#self-learning).
 - **Reminders** — create, list, and cancel reminders through chat tools or the API.
-  Delivery uses an organization webhook or the user's private Telegram chat with this agent.
+  Delivery uses an organization webhook or the user's private Telegram or WhatsApp
+  chat with this agent; later WhatsApp delivery needs an approved template.
   See [Reminders](#reminders).
 
 ### Built-in actions
@@ -60,11 +67,14 @@ timezone, or cancellation target should trigger a clarification.
 `AGENT_TOOLS_ENABLED=1` enables these tools by default. `AGENT_MAX_TOOL_ROUNDS=4`
 bounds tool rounds (maximum 12 calls per turn), followed by a final model response.
 `GET /agents/:id/capabilities` lists the available tools. `actions` records successful
-and failed calls in the chat response. This is a bounded action system, not arbitrary
-shell execution or autonomous model training.
+and failed calls in the chat response. Private chats can learn recurring combinations
+of read-only actions. See [Self-learning](#self-learning).
 
-An action journal saves model calls before execution and stores their results. Channel
-retries replay the saved actions; reminder creation also uses an idempotency key.
+An action journal saves tool calls before execution and stores their results.
+Send a unique `Idempotency-Key` for each chat turn and repeat it only with the same
+input on retry. A retry resumes the original user turn and its journal. The provider
+may generate the final answer again. An active or conflicting key returns HTTP 409
+before a new turn is written or a stream opens.
 
 ### Telegram bots
 
@@ -80,6 +90,11 @@ canonical customer ID from **Users** (or `POST /users/connect`), migrating memor
 and reminders. Group participants do not share conversation history. `/new` starts a
 fresh conversation.
 
+Group replies use business knowledge and group history only. Personal memory,
+customer timezone, and reminder/memory tools are available in private chats.
+Conversation visibility is persisted so a group cannot resume private history,
+even for the same customer.
+
 Channel conversations also rotate automatically after **30 minutes of inactivity**
 or **20 user turns**, whichever comes first. These defaults are configurable with
 `CHANNEL_SESSION_IDLE_MINUTES` and `CHANNEL_SESSION_MAX_TURNS`. Rotation retains the
@@ -89,8 +104,9 @@ canonical user memories and reminders continue across sessions.
 The bot token is never returned by the API and is encrypted at rest when
 `SECRET_ENCRYPTION_KEY` is configured. Telegram updates are deduplicated before
 being handed to the durable channel worker. A PostgreSQL advisory lock ensures only
-one Riwaq replica polls each bot. WhatsApp and other providers can be
-added as adapters over the same `agent_channels` and canonical chat layer.
+one Riwaq replica polls each bot. WhatsApp Cloud API uses the same channel tables
+and canonical pipeline through signed HTTPS webhooks. See
+[WhatsApp setup and group restrictions](docs/integrations-and-workflows.md#whatsapp).
 
 **Knowledge and user scope:**
 
@@ -98,11 +114,13 @@ added as adapters over the same `agent_channels` and canonical chat layer.
 | --- | --- |
 | Agent private KB | All users of its owning agent |
 | Organization shared KB | All agents and their users in the organization |
+| Customer-private KB | Canonical customer through the owning agent; organization operators can manage it; excluded from groups |
 | User memory, conversations, reminders | Bound to agent and canonical user; operators can manage their organization |
 | Learning review candidates | Operator-only until exact reviewed text is published |
 
 Organization boundaries are enforced by authenticated routes and database constraints.
-Do not upload personal material to an agent KB expecting per-user access control.
+Upload personal documents to a customer-private collection rather than the agent's
+default KB when they need per-customer access control.
 
 ---
 
@@ -132,7 +150,7 @@ through creating an organization, setting `RIWAQ_API_KEY`, and protecting the
 console with `RIWAQ_DASHBOARD_TOKEN`.
 
 For a production-style deployment using the published
-`ghcr.io/fathah/rewaq:latest` image:
+`ghcr.io/fathah/riwaq:latest` image:
 
 ```bash
 cp .env.production.example .env.production
@@ -191,14 +209,16 @@ and does not expose management actions.
 - `POST /organizations` returns an **API key once** — store it. It is admin-token
   protected when `ADMIN_TOKEN` is configured and rate-limited otherwise.
 - Tenant endpoints require `Authorization: Bearer <key>`. The key resolves to a
-  single org, and all queries are scoped to it, so tenants can't see each other's data.
+  single org and grants operator authority. Keep this key on trusted servers.
 - Admin organization endpoints require `X-Admin-Token`. The management console can
   combine it with a signed, server-selected
   organization ID to switch workspaces. These credentials never reach browser code.
-- In production, chat also requires `X-End-User-Token`: a short-lived HMAC token signed
-  by the organization's trusted backend. Its `{ sub, orgId, exp }` claims bind memory
-  and conversation access to an authenticated end user; request-body `endUserId` is
-  accepted only outside production.
+- Trusted tenant backends issue customer tokens through `POST /users/:userId/token`
+  using their organization API key. The deployment-wide signing master stays with
+  the deployment operator. Public clients send only `X-End-User-Token`; they never
+  receive an organization API key. Claims bind organization, customer and expiry,
+  and customer requests are denied access to operator routes. Native/OpenAI chat,
+  customer knowledge and scoped workflow APIs support this customer-only mode.
 
 ---
 
@@ -359,20 +379,17 @@ canonical result don't change, so existing clients never break.
 > OpenAI projection of the same canonical result, and is independent of which provider an
 > agent uses _outbound_; a Claude-backed agent is still reachable here.
 
-Point any OpenAI client at `http://localhost:3000/v1`, use your **org API key** as the
-OpenAI key, and pass the **agent id or name** as `model`. The same RAG + memory +
-analytics pipeline runs underneath.
+Point an OpenAI client at `http://localhost:3000/v1`, use the signed **customer token**
+as its API key, and pass the **agent id or name** as `model`. Server operators may
+also supply an organization API key together with `X-End-User-Token`.
 
 ```python
 from openai import OpenAI
 
 client = OpenAI(
     base_url="http://localhost:3000/v1",
-    api_key="riwaq_...",
-    default_headers={"X-End-User-Token": "<signed token>"},
+    api_key="<signed customer token>",
 )
-
-client.models.list()          # your agents, listed as models
 
 resp = client.chat.completions.create(
     model="Support Bot",                       # agent id or name
@@ -385,14 +402,18 @@ print(resp.choices[0].message.content)
 
 ```bash
 # streaming, raw HTTP
-curl -sX POST $B/v1/chat/completions -H "authorization: Bearer $KEY" \
+curl -sX POST $B/v1/chat/completions -H "authorization: Bearer $CUSTOMER_TOKEN" \
   -H 'content-type: application/json' \
   -d "{\"model\":\"$AGENT\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true}"
 ```
 
-- **Timezone** — native and OpenAI-compatible requests accept the Riwaq `timezone` field
-  (IANA name). It is stored for the user; an unknown timezone should be clarified before
-  scheduling an ambiguous local time.
+- **Confirmations** — pass the returned `riwaq.conversationId` as `conversationId`
+  on the subsequent confirmation request. For the Python SDK use
+  `extra_body={"conversationId": resp.riwaq["conversationId"]}`. Send the updated
+  message history including the user's explicit confirmation and use a new request key.
+- **Timezone** — private interactive chat can set the profile with the `timezone`
+  field (IANA name). A scheduled workflow runs in its own timezone and leaves the
+  profile unchanged. Clarify ambiguous local times before setting reminders.
 - **History is client-owned** — send the full `messages` array each call (OpenAI contract).
 - **Client `system` messages are ignored** — the agent's own system prompt and grounding
   rules stay authoritative.
@@ -405,8 +426,38 @@ Works out of the box with the `openai` SDKs, LangChain, OpenWebUI, LibreChat, an
 
 ## Self-learning
 
-Learning means persistent memory and reviewed knowledge accumulation; it does not
-retrain the underlying model or prove that answer quality improves automatically.
+Riwaq learns within the application. It retrieves saved facts, corrections and
+knowledge for future requests to an existing model provider. No model training
+or training data export is involved.
+
+- **Memory** — Riwaq compares the original user turns when updating similar facts.
+  Explicit edits and deletions take precedence over older jobs. Incomplete or malformed
+  extraction responses remain retryable. The `list_memories` tool accepts a literal
+  `query` and an `offset` to find older facts in pages of 20.
+- **Private corrections** — on the first downvote of an eligible factual reply,
+  Riwaq can spend one query embedding and up to one completion checking current
+  knowledge. A proposed correction must quote an accessible passage verbatim.
+  The feedback response includes the passage and source, or `correction: null` when
+  no evidence qualifies. The model can misinterpret a passage. Use the Playground
+  or send `{"rating":"down","correction":"My preferred pickup time is noon."}`
+  to `POST /messages/:id/feedback` to supply your own correction. Send `null` as the
+  correction to clear it. A correction applies to the same question for the same
+  agent and customer, including in a new private chat. Deleting the document removes
+  a sourced correction. Private corrections stay out of the shared publication queue.
+- **Learned skills** — after two consecutive successful uses of the same sequence,
+  or one successful use with a helpful vote, Riwaq can reuse 2–4 distinct local
+  read tools. For example, asking “List my reminders and tell me the time” can
+  trigger fresh `current_time` and `list_reminders` calls before the model answers.
+  Other permitted reads are `list_schedules` and unfiltered `list_memories`. Only
+  a reminder status filter can be saved. New requests always read current data.
+  The trigger matches case-sensitive text after trimming and Unicode normalization.
+  A downvote on the latest result stops reuse. The customer can list and delete
+  skills using the routes below. Future repetitions can teach the skill again.
+  Writes, external APIs, groups and scheduled runs are excluded.
+- **Answer quality** — use the agent's Learning page or [evaluation API](docs/evaluations.md)
+  to compare repeated runs against the same approved reference answers. Each
+  run requires explicit confirmation of provider usage. These are estimates of
+  business knowledge accuracy and source support.
 
 - **Feedback** — a completed answer's `messageId` can receive `up` or `down` from
   its authenticated user. Candidate grouping requires both similar questions and
@@ -419,7 +470,8 @@ retrain the underlying model or prove that answer quality improves automatically
 - **Publish** — approval returns HTTP 202 with `status:"publishing"`. A durable
   publication worker indexes the saved reviewed text, then marks it `approved`.
   Failed attempts expose `publicationError`, `publicationAttempts`, and
-  `publicationRetryAt`; retry uses the same reviewed content.
+  `publicationRetryAt`. Deleting a published document returns the candidate to
+  `pending` for fresh review. Uploads without searchable text return HTTP 422.
 - **Report** — `retrievalCoverage` measures similarity coverage, while `feedback`
   reports actual up/down ratings. Neither is an answer-correctness evaluation.
   Legacy `coverage.answerRate` remains a deprecated retrieval-only alias.
@@ -461,8 +513,9 @@ Metrics expose `riwaq_queue_learning_outbox_pending` and
 
 Ask an agent to create a reminder with an explicit time and timezone, or use the
 operator API. An organization webhook takes priority. Without one, delivery resolves
-the canonical user's identity to this agent's connected **private Telegram chat**;
-group-only sessions are never used. Chat tools reject scheduling if no destination
+the canonical user's identity to this agent's connected **private Telegram or
+WhatsApp chat**; later/recurring WhatsApp delivery requires an approved utility
+template. Group-only sessions are never used. Chat tools reject scheduling if no destination
 exists. The operator API can stage reminders before delivery is configured, but they
 will enter `error` if no destination exists when due.
 
@@ -550,7 +603,11 @@ Webhook payload:
 | GET    | `/knowledge-bases/:kbId/documents`        | list documents (with status)                                                      |
 | DELETE | `/knowledge-bases/:kbId/documents/:docId` | delete (cascades to chunks)                                                       |
 | POST   | `/agents/:id/chat`                        | `{ endUserId, message, conversationId?, timezone? }`; `?stream=1` SSE; `?format=openai`      |
-| POST   | `/messages/:id/feedback`                  | `{ rating: "up" \| "down" }`; `up` feeds self-learning                            |
+| POST   | `/messages/:id/feedback`                  | Rating `up` or `down`. Down accepts optional private `correction` text or null |
+| GET    | `/agents/:id/learned-skills` | Customer's read-only routines. Operators supply `?endUserId=…` |
+| DELETE | `/agents/:id/learned-skills/:skillId` | Forget a routine for the same customer scope |
+| GET, POST | `/agents/:id/evaluations/sets` | List or save approved knowledge checks (operator) |
+| GET, POST | `/agents/:id/evaluations/sets/:setId/runs` | View history or authorize one evaluation (operator) |
 | GET    | `/agents/:id/analytics/top-questions`     | most-asked topics                                                                 |
 | GET    | `/agents/:id/analytics/learning`          | retrieval coverage, feedback, gaps, publication states                          |
 | GET    | `/agents/:id/learning-jobs` | operator-only background learning status, paginated |
@@ -564,7 +621,7 @@ Webhook payload:
 | GET    | `/agents/:id/reminders/:rid`              | get one reminder                                                                  |
 | DELETE | `/agents/:id/reminders/:rid`              | cancel a reminder                                                                 |
 | POST   | `/agents/:id/reminders/:rid/retry` | retry failed or abandoned delivery |
-| GET    | `/agents/:id/reminders/:rid/deliveries`   | webhook/private Telegram delivery audit trail                                                      |
+| GET    | `/agents/:id/reminders/:rid/deliveries`   | webhook/private Telegram/WhatsApp delivery audit trail                                             |
 | POST   | `/v1/chat/completions`                    | OpenAI-compatible; `model` = agent id/name; `stream` supported                    |
 | GET    | `/v1/models`                              | the org's agents, as OpenAI models                                                |
 | GET    | `/health`                                 | DB ping                                                                           |
@@ -595,7 +652,8 @@ organization (tenant boundary, scoped by API key)
   topic centroid (whose centroid then shifts toward it via a running mean), or seeds a new
   cluster. Counts + recency give "most asked" with no manual tagging.
 - **Reviewed learning** turns sanitized operator-approved answers into KB knowledge;
-  **reminders** deliver by webhook or private Telegram (see the sections above).
+  **reminders** deliver by webhook, private Telegram or configured private WhatsApp
+  templates (see the sections above).
 - The **background learning loop** (memory, topics, gap signal, optional reminder
   extraction) uses a PostgreSQL outbox written atomically with completed answers.
   Memory revisions fence older jobs after a correction or forget request.
@@ -685,26 +743,38 @@ npm run typecheck  # tsc --noEmit
 npm run migrate    # apply migrations standalone
 ```
 
+With a disposable `TEST_DATABASE_URL`, run `npm run check` for the complete suite,
+or `npm test -- scenarios.test.ts` for the
+[44 real-world action journeys](docs/real-world-test-cases.md).
+
 ## Status & roadmap
 
 Working: tenancy + org auth, agents with auto private KB, shared KBs, ingestion
 (pdf/txt/md), HNSW-indexed retrieval, per-agent LLM provider (Anthropic or any
 OpenAI-compatible endpoint), native + inbound-OpenAI-compatible chat (with streaming),
 per-user memory, topic analytics, authenticated feedback, **reviewed learning**, scoped
-chat tools, and **recoverable reminders** (webhooks/private Telegram, timezone-aware
-recurrence, optional passive extraction).
+chat tools, **customer-private documents**, **intent routing**, configurable
+**business API tools**, **cron workflows**, and **recoverable reminders**
+(webhooks/private Telegram/WhatsApp, timezone-aware recurrence, optional passive
+extraction). WhatsApp groups use Meta's eligible API-managed group capability;
+personal data and tools remain restricted to private conversations.
 
 Production controls now include signed end-user identity, encrypted tenant credentials,
 explicit provider allowlists, admin-gated provisioning, per-org rate/concurrency limits,
 request-time destination revalidation, persistent token/spend/storage governance,
-Redis/Dragonfly-backed ingestion and PostgreSQL learning/publication outboxes, readiness, request IDs, structured
-request logs, queue-aware Prometheus metrics, OpenAPI 3.1, bounded shutdown, and a non-root image.
+PostgreSQL outboxes with encrypted ingestion payloads, readiness, request IDs,
+safe structured logs, Prometheus metrics and alert rules, a Grafana dashboard,
+OpenAPI 3.1, bounded shutdown, socket-level connection pinning, and non-root images.
 
-Still deferred (see [TODO.md](TODO.md)): read-only shared-KB permissions, infrastructure
-egress enforcement/connection pinning, retrieval re-ranking, conversation summarization,
-distributed tracing/dashboards, and dated load, restore, and rotation drill evidence.
+Further work includes read-only shared-KB roles, retrieval re-ranking, conversation
+summarization and distributed tracing. Deployment operators must apply infrastructure
+egress policy, configure channels and providers, and validate business-quality and
+load targets. See the [release validation record](docs/production-readiness.md) for
+completed tests and the current deployment checks.
 
 Local automated tests verify contracts and failure recovery with mocked provider/delivery
-responses. Live model tool quality, real Telegram/webhook delivery, sustained production
-load, and deployment recovery SLOs still need dated evaluation evidence. This project
-is not yet a demonstrated autonomous self-improving system.
+responses. Use the [Telegram and WhatsApp checklist](docs/channel-acceptance.md) for
+private staging accounts. Live model tool quality, real channel delivery, sustained production load
+and deployment recovery SLOs require dated acceptance results for the target
+environment. Reviewed learning retains explicit operator control over shared
+knowledge publication.

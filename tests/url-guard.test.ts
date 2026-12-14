@@ -17,6 +17,12 @@ describe('isBlockedIp', () => {
     'fd00::1', // IPv6 ULA
     'fe80::1', // IPv6 link-local
     '::ffff:127.0.0.1', // IPv4-mapped loopback
+    '::ffff:7f00:1',
+    '::ffff:a00:1',
+    'fd00::8.8.8.8',
+    '2001:db8::8.8.8.8',
+    '::8.8.8.8',
+    'not-an-ip',
   ]
   for (const ip of blocked) {
     it(`blocks ${ip}`, () => expect(isBlockedIp(ip)).toBe(true))

@@ -1,4 +1,5 @@
-import { and, eq, ne } from 'drizzle-orm'
+import { logError } from '../lib/log-error'
+import { and, asc, eq, gt, ne, or } from 'drizzle-orm'
 import postgres from 'postgres'
 import { db, sql } from '../db/client'
 import { agentChannels, channelEvents } from '../db/schema'
@@ -14,6 +15,7 @@ import { ChannelError, recordTelegramUpdate } from './channels'
 
 const POLL_TIMEOUT_SECONDS = 25
 const RECONCILE_INTERVAL_MS = 30_000
+const RECOVERY_BATCH_SIZE = 100
 // Two-key advisory locks avoid colliding with locks used by other subsystems.
 const LOCK_NAMESPACE = 1_381_586_257
 
@@ -28,6 +30,7 @@ let reconcileInFlight: Promise<void> | null = null
 let lockPool: ReturnType<typeof postgres> | null = null
 let lockConnection: Awaited<ReturnType<typeof sql.reserve>> | null = null
 const pollers = new Map<string, Poller>()
+let recoveryCursor: { id: string; createdAt: Date } | null = null
 
 async function ensureLockConnection(): Promise<void> {
   if (lockConnection) return
@@ -111,15 +114,14 @@ async function runChannelPoller(
           .set({ status: 'error', lastError: error.message.slice(0, 1000), updatedAt: new Date() })
           .where(eq(agentChannels.id, channelId))
           .catch(() => {})
-        console.error(`[telegram] channel ${channelId} stopped: ${error.message}`)
+        logError('telegram.auth_failed', error, { resourceId: channelId })
         return
       }
 
       failures += 1
       const backoffMs = Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5))
       if (failures === 1 || failures % 10 === 0) {
-        const message = error instanceof Error ? error.message : 'polling failed'
-        console.warn(`[telegram] channel ${channelId} polling retry in ${backoffMs}ms: ${message}`)
+        logError('telegram.poll_retry', error, { resourceId: channelId, retryInMs: backoffMs, level: 'warn' })
       }
       await sleep(backoffMs, signal)
     }
@@ -144,7 +146,7 @@ async function startChannel(
   pollers.set(row.id, poller)
   poller.task = runChannelPoller(row.id, token, abort.signal)
     .catch((error) => {
-      if (!abort.signal.aborted) console.error(`[telegram] channel ${row.id} poller crashed`, error)
+      if (!abort.signal.aborted) logError('telegram.poll_crashed', error, { resourceId: row.id })
     })
     .finally(async () => {
       if (pollers.get(row.id) === poller) pollers.delete(row.id)
@@ -185,7 +187,10 @@ async function doReconcile(): Promise<void> {
 export async function reconcileTelegramPollers(): Promise<void> {
   if (!running) return
   if (!reconcileInFlight) {
-    reconcileInFlight = doReconcile().finally(() => {
+    reconcileInFlight = (async () => {
+      await recoverUnfinishedEvents()
+      await doReconcile()
+    })().finally(() => {
       reconcileInFlight = null
     })
   }
@@ -199,19 +204,33 @@ export async function stopTelegramChannelPolling(channelId: string): Promise<voi
   await poller.task
 }
 
-async function recoverUnfinishedEvents(): Promise<void> {
+/** One bounded page per reconciliation. The cursor advances across all unfinished
+ * events, so a backlog larger than 1000 or exhausted early jobs cannot starve
+ * later events. A completed pass starts again to find newly inserted older IDs. */
+export async function recoverUnfinishedEvents(): Promise<number> {
   const rows = await db
-    .select({ id: channelEvents.id })
+    .select({ id: channelEvents.id, createdAt: channelEvents.createdAt })
     .from(channelEvents)
     .innerJoin(agentChannels, eq(agentChannels.id, channelEvents.channelId))
     .where(and(
       eq(agentChannels.provider, 'telegram'),
       eq(agentChannels.status, 'active'),
       ne(channelEvents.status, 'processed'),
+      recoveryCursor ? or(gt(channelEvents.createdAt, recoveryCursor.createdAt),
+        and(eq(channelEvents.createdAt, recoveryCursor.createdAt), gt(channelEvents.id, recoveryCursor.id))) : undefined,
     ))
-    .limit(1000)
-  await Promise.all(rows.map((row) => enqueueChannelEvent({ eventId: row.id })))
-  if (rows.length > 0) console.log(`[telegram] recovered ${rows.length} unfinished update(s)`)
+    .orderBy(asc(channelEvents.createdAt), asc(channelEvents.id))
+    .limit(RECOVERY_BATCH_SIZE)
+  recoveryCursor = rows.length === RECOVERY_BATCH_SIZE ? rows[rows.length - 1]! : null
+  const failures: unknown[] = []
+  // Preserve submission order and bound concurrent queue work. Multiple API
+  // replicas deduplicate submissions through the fixed provider-event job ID.
+  for (const row of rows) {
+    try { await enqueueChannelEvent({ eventId: row.id }) }
+    catch (error) { failures.push(error) }
+  }
+  if (failures.length) throw new AggregateError(failures, 'Channel recovery queue submission failed')
+  return rows.length
 }
 
 /** Start the lightweight in-process Telegram gateway. One reserved Postgres
@@ -220,11 +239,10 @@ async function recoverUnfinishedEvents(): Promise<void> {
 export async function startTelegramPolling(): Promise<void> {
   if (running || !env.TELEGRAM_POLLING_ENABLED) return
   running = true
-  await recoverUnfinishedEvents()
   await reconcileTelegramPollers()
   reconcileTimer = setInterval(() => {
     void reconcileTelegramPollers().catch((error) => {
-      console.error('[telegram] failed to reconcile polling channels', error)
+      logError('telegram.reconcile_failed', error)
     })
   }, RECONCILE_INTERVAL_MS)
   reconcileTimer.unref()
@@ -245,6 +263,7 @@ export async function stopTelegramPolling(): Promise<void> {
   })
   await Promise.all(tasks)
   pollers.clear()
+  recoveryCursor = null
   await closeLockConnection()
   console.log('[telegram] polling gateway stopped')
 }

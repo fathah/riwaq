@@ -28,6 +28,33 @@ export async function encryptLegacyLlmSecrets(): Promise<number> {
   return migrated
 }
 
+/** Seal reminder signing secrets created before encryption was configured.
+ * Use the explicit state flag, including for plaintext that resembles an envelope. */
+export async function encryptLegacyWebhookSecrets(): Promise<number> {
+  if (!encryptionEnabled()) return 0
+
+  const rows = await db
+    .select({ id: organizations.id, secret: organizations.webhookSecret })
+    .from(organizations)
+    .where(and(isNotNull(organizations.webhookSecret), eq(organizations.webhookSecretEncrypted, false)))
+
+  let migrated = 0
+  for (const row of rows) {
+    if (!row.secret) continue
+    const updated = await db
+      .update(organizations)
+      .set({ webhookSecret: encryptSecret(row.secret), webhookSecretEncrypted: true })
+      .where(and(
+        eq(organizations.id, row.id),
+        eq(organizations.webhookSecretEncrypted, false),
+        eq(organizations.webhookSecret, row.secret),
+      ))
+      .returning({ id: organizations.id })
+    migrated += updated.length
+  }
+  return migrated
+}
+
 /** Seal channel credentials that were created in development before an
  * encryption key was configured. Production never leaves a bot token plaintext. */
 export async function encryptLegacyChannelSecrets(): Promise<number> {

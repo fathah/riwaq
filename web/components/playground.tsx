@@ -3,7 +3,7 @@
 import Link from 'next/link'
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react'
 import toast from 'react-hot-toast'
-import type { Agent, ChatCitation, ChatResult } from '../lib/riwaq'
+import type { Agent, ChatCitation, ChatResult, PlaygroundFeedback } from '../lib/riwaq'
 
 type ChatMessage = {
   id: string
@@ -16,9 +16,6 @@ type ChatMessage = {
   finishReason?: string
   storedMessageId?: string
   actions?: ChatResult['actions']
-  feedback?: 'up' | 'down'
-  feedbackPending?: boolean
-  feedbackError?: string
   error?: boolean
 }
 
@@ -30,6 +27,87 @@ const starters = [
 
 function messageId(): string {
   return `${Date.now()}-${Math.random().toString(36).slice(2)}`
+}
+
+// Keep editing state with the answer. Typing a correction on an earlier turn
+// should never trigger the chat's scroll-to-newest-message effect.
+function MessageFeedback({ agentId, storedMessageId }: { agentId: string; storedMessageId: string }) {
+  const [rating, setRating] = useState<'up' | 'down'>()
+  const [correction, setCorrection] = useState<PlaygroundFeedback['correction']>()
+  const [editing, setEditing] = useState(false)
+  const [draft, setDraft] = useState('')
+  const [pending, setPending] = useState(false)
+  const [error, setError] = useState('')
+  const panel = useRef<HTMLDivElement>(null)
+
+  useEffect(() => {
+    if (rating === 'down' || error) panel.current?.scrollIntoView({ block: 'nearest' })
+  }, [rating, correction, editing, error])
+
+  async function save(next: 'up' | 'down', text?: string | null) {
+    if (pending || (next === rating && text === undefined)) return
+    setPending(true)
+    setError('')
+    try {
+      const response = await fetch('/api/playground/feedback', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ messageId: storedMessageId, rating: next, correction: text }),
+      })
+      const result = await response.json().catch(() => null) as (PlaygroundFeedback & { error?: string }) | null
+      if (!response.ok || !result?.ok) throw new Error(result?.error || 'Feedback could not be saved.')
+      setRating(next)
+      setCorrection(result.correction)
+      setDraft('')
+      setEditing(false)
+      toast.success(next === 'up' ? 'Saved for learning review' : text === null ? 'Correction cleared'
+        : text ? 'Private correction saved' : 'Feedback saved')
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : 'Feedback could not be saved.')
+    } finally { setPending(false) }
+  }
+
+  return (
+    <div ref={panel}>
+      <div className="message-feedback" role="group" aria-label="Rate this answer">
+        <button aria-pressed={rating === 'up'} disabled={pending} onClick={() => void save('up')} type="button">{rating === 'up' ? '✓ ' : ''}Helpful</button>
+        <button aria-pressed={rating === 'down'} disabled={pending} onClick={() => void save('down')} type="button" title="A factual answer may be checked against current knowledge using the configured provider.">{rating === 'down' ? '✓ ' : ''}Needs improvement</button>
+        {pending && <small role="status">Saving…</small>}
+        {rating === 'up' && !pending && <Link href={`/agents/${agentId}/learning`}>Review learning →</Link>}
+      </div>
+      {rating === 'down' && correction !== undefined && (
+        <section className="private-correction" aria-label="Private correction">
+          <strong>Private correction</strong>
+          <small>This applies to the same question under this agent’s Playground identity. It stays out of shared knowledge.</small>
+          {correction && !editing ? <>
+            <p>{correction.text}</p>
+            <small>{correction.source === 'knowledge' ? `From the knowledge base${correction.documentName ? ` · ${correction.documentName}` : ''}` : 'Provided by you'}</small>
+            <div>
+              <button type="button" className="text-button" disabled={pending} onClick={() => {
+                setDraft(correction.source === 'customer' ? correction.text : '')
+                setEditing(true)
+                setError('')
+              }}>{correction.source === 'customer' ? 'Edit correction' : 'Write your own correction'}</button>
+              <button type="button" className="text-button" disabled={pending} onClick={() => void save('down', null)}>Clear correction</button>
+            </div>
+          </> : (
+            <form onSubmit={event => { event.preventDefault(); if (draft.trim()) void save('down', draft.trim()) }}>
+              <label>
+                <span>What should the answer be? (optional)</span>
+                <textarea rows={3} maxLength={2000} disabled={pending} value={draft}
+                  onChange={event => { setDraft(event.target.value); setError('') }} />
+              </label>
+              <div>
+                <button className="button button-primary" type="submit" disabled={pending || !draft.trim()}>Save private correction</button>
+                {editing && <button className="text-button" type="button" disabled={pending} onClick={() => { setEditing(false); setError(''); setDraft('') }}>Cancel</button>}
+                <small>{draft.length}/2,000</small>
+              </div>
+            </form>
+          )}
+        </section>
+      )}
+      {error && <p className="inline-error" role="alert">{error}</p>}
+    </div>
+  )
 }
 
 export function Playground({ agents }: { agents: Agent[] }) {
@@ -89,27 +167,6 @@ export function Playground({ agents }: { agents: Agent[] }) {
       toast.error(message)
     } finally {
       setPending(false)
-    }
-  }
-
-  async function rateMessage(message: ChatMessage, rating: 'up' | 'down') {
-    if (!message.storedMessageId || message.feedbackPending || message.feedback === rating) return
-    const update = (patch: Partial<ChatMessage>) => setMessages((current) => current.map((item) => item.id === message.id ? { ...item, ...patch } : item))
-    update({ feedbackPending: true, feedbackError: undefined })
-    try {
-      const response = await fetch('/api/playground/feedback', {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ messageId: message.storedMessageId, rating }),
-      })
-      const result = await response.json().catch(() => null) as { error?: string } | null
-      if (!response.ok) throw new Error(result?.error || 'Feedback could not be saved')
-      update({ feedback: rating })
-      toast.success(rating === 'up' ? 'Saved for learning review' : 'Feedback saved')
-    } catch (error) {
-      const feedbackError = error instanceof Error ? error.message : 'Feedback could not be saved'
-      update({ feedbackError })
-    } finally {
-      update({ feedbackPending: false })
     }
   }
 
@@ -185,13 +242,7 @@ export function Playground({ agents }: { agents: Agent[] }) {
               )}
               {message.role === 'assistant' && !message.error && message.finishReason && message.finishReason !== 'stop' && <small className="workspace-note">{message.finishReason === 'length' ? 'This answer reached its length limit. Ask the agent to continue.' : 'This answer did not complete. Try again to get a complete response.'}</small>}
               {message.role === 'assistant' && !message.error && message.storedMessageId && message.finishReason === 'stop' && (
-                <div className="message-feedback" role="group" aria-label="Rate this answer">
-                  <button aria-pressed={message.feedback === 'up'} disabled={message.feedbackPending} onClick={() => void rateMessage(message, 'up')} type="button">{message.feedback === 'up' ? '✓ ' : ''}Helpful</button>
-                  <button aria-pressed={message.feedback === 'down'} disabled={message.feedbackPending} onClick={() => void rateMessage(message, 'down')} type="button">{message.feedback === 'down' ? '✓ ' : ''}Needs improvement</button>
-                  {message.feedbackPending && <small role="status">Saving…</small>}
-                  {message.feedback === 'up' && !message.feedbackPending && <Link href={`/agents/${agentId}/learning`}>Review learning →</Link>}
-                  {message.feedbackError && <small className="inline-error" role="alert">{message.feedbackError}</small>}
-                </div>
+                <MessageFeedback agentId={agentId} storedMessageId={message.storedMessageId} />
               )}
             </div>
           </article>

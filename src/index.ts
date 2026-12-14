@@ -1,3 +1,4 @@
+import { logError } from './lib/log-error'
 import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
@@ -5,7 +6,7 @@ import { env } from './env'
 import { migrate } from './db/migrate'
 import { sql } from './db/client'
 import { recoverStuckIngestions } from './services/ingest'
-import { encryptLegacyChannelSecrets, encryptLegacyLlmSecrets } from './services/secrets'
+import { encryptLegacyChannelSecrets, encryptLegacyLlmSecrets, encryptLegacyWebhookSecrets } from './services/secrets'
 import { startWorkers, closeQueues, queueMetrics } from './lib/queue'
 import { closeRedis, redisEnabled } from './lib/redis'
 import type { AppEnv } from './types'
@@ -18,6 +19,8 @@ import { openaiRoute } from './routes/openai'
 import { feedbackRoute } from './routes/feedback'
 import { analyticsRoute } from './routes/analytics'
 import { learningRoute } from './routes/learning'
+import { evaluationsRoute } from './routes/evaluations'
+import { learnedSkillsRoute } from './routes/learned-skills'
 import { remindersRoute } from './routes/reminders'
 import { startReminderScheduler, stopReminderScheduler } from './services/reminders'
 import { operations, operationalMetrics } from './middleware/operations'
@@ -31,6 +34,16 @@ import { usersRoute } from './routes/users'
 import { startLearningPublisher, stopLearningPublisher } from './services/learning'
 import { startLearningJobs, stopLearningJobs, learningJobMetrics } from './services/learning-jobs'
 import { learningJobsRoute } from './routes/learning-jobs'
+import { whatsappWebhookRoute, whatsappManagementRoute } from './routes/whatsapp'
+import { startWhatsAppRecovery, stopWhatsAppRecovery } from './services/whatsapp'
+import { schedulesRoute } from './routes/schedules'
+import { startScheduleScheduler, stopScheduleScheduler, scheduleMetrics } from './services/schedules'
+import { ingestionJobsRoute } from './routes/ingestion-jobs'
+import { startIngestionJobs, stopIngestionJobs, ingestionJobMetrics } from './services/ingestion-jobs'
+import { closeGuardedFetch } from './lib/guarded-fetch'
+import { apiToolsRoute } from './routes/api-tools'
+import { closeApiToolDispatcher } from './services/api-tools'
+import { closeWebhookDispatcher } from './lib/webhook'
 
 export const app = new Hono<AppEnv>()
 
@@ -41,7 +54,7 @@ export const app = new Hono<AppEnv>()
 app.onError((err, c) => {
   const status = errorStatus(err)
   const message = status >= 500 ? 'internal error' : errorMessage(err)
-  if (status >= 500) console.error('[error]', c.req.method, c.req.path, err)
+  if (status >= 500) logError('http.request_failed', err, { requestId: c.get('requestId'), status, method: c.req.method })
   if (c.req.path.startsWith('/v1/')) {
     const type = status >= 500 ? 'api_error' : 'invalid_request_error'
     return c.json({ error: { message, type, code: null } }, status as 400)
@@ -77,12 +90,15 @@ app.get('/metrics', async (c) => {
   if (!env.ADMIN_TOKEN || provided !== env.ADMIN_TOKEN) return c.json({ error: 'not found' }, 404)
   const queues = await queueMetrics().catch(() => ({ enabled: 0, scrape_error: 1 }))
   Object.assign(queues, await learningJobMetrics())
+  Object.assign(queues, await ingestionJobMetrics())
+  Object.assign(queues, await scheduleMetrics())
   const queueText = Object.entries(queues).map(([name, value]) => `riwaq_queue_${name} ${value}`).join('\n')
   return c.text(`${operationalMetrics()}${queueText}\n`, 200, { 'Content-Type': 'text/plain; version=0.0.4' })
 })
 
 // Each sub-app applies org-auth internally (except the public POST /organizations).
 // All are mounted at root and declare absolute paths.
+app.route('/', whatsappWebhookRoute)
 app.route('/', organizationsRoute)
 app.route('/', agentsRoute)
 app.route('/', knowledgeBasesRoute)
@@ -92,7 +108,13 @@ app.route('/', openaiRoute)
 app.route('/', feedbackRoute)
 app.route('/', analyticsRoute)
 app.route('/', learningRoute)
+app.route('/', evaluationsRoute)
+app.route('/', learnedSkillsRoute)
 app.route('/', remindersRoute)
+app.route('/', schedulesRoute)
+app.route('/', ingestionJobsRoute)
+app.route('/', whatsappManagementRoute)
+app.route('/', apiToolsRoute)
 app.route('/', channelsRoute)
 app.route('/', memoriesRoute)
 app.route('/', usersRoute)
@@ -116,17 +138,20 @@ function errorMessage(err: unknown): string {
 
 async function main() {
   await migrate()
-  const encryptedSecrets = await encryptLegacyLlmSecrets() + await encryptLegacyChannelSecrets()
+  const encryptedSecrets = await encryptLegacyLlmSecrets() + await encryptLegacyChannelSecrets() + await encryptLegacyWebhookSecrets()
   if (encryptedSecrets > 0) {
-    console.log(`[riwaq] encrypted ${encryptedSecrets} legacy LLM credential(s)`)
+    console.log(`[riwaq] encrypted ${encryptedSecrets} legacy credential(s)`)
   }
   // Boot recovery: fail any ingestion left "processing" by a previous crash.
-  await recoverStuckIngestions().catch((err) => console.error('[riwaq] recovery scan failed', err))
+  await recoverStuckIngestions().catch((err) => logError('process.recovery_failed', err))
 
   // Durable job workers (no-op unless REDIS_URL is set).
   startWorkers()
   startLearningPublisher()
   startLearningJobs()
+  startIngestionJobs()
+  startScheduleScheduler()
+  startWhatsAppRecovery()
   console.log(`[riwaq] durable jobs: ${redisEnabled ? 'DragonflyDB/Redis' : 'in-process fallback'}`)
 
   // Telegram uses outbound long polling: no public URL, reverse proxy, or extra
@@ -163,7 +188,7 @@ async function main() {
       })
       await Promise.race([drained, deadline])
     } catch (err) {
-      console.error('[riwaq] error closing HTTP server', err)
+      logError('process.http_drain_failed', err)
       if ('closeAllConnections' in server && typeof server.closeAllConnections === 'function') {
         server.closeAllConnections()
       }
@@ -175,15 +200,15 @@ async function main() {
     let workerDeadline: NodeJS.Timeout | undefined
     try {
       await Promise.race([
-        Promise.all([stopReminderScheduler(), stopLearningPublisher(), stopLearningJobs(), stopTelegramPolling(), closeQueues()]),
+        Promise.all([stopReminderScheduler(), stopLearningPublisher(), stopLearningJobs(), stopIngestionJobs(), stopScheduleScheduler(), stopWhatsAppRecovery(), stopTelegramPolling(), closeQueues(), closeGuardedFetch(), closeApiToolDispatcher(), closeWebhookDispatcher()]),
         new Promise<never>((_, reject) => { workerDeadline = setTimeout(() => reject(new Error('Worker shutdown deadline exceeded; unfinished jobs remain recoverable')), env.SHUTDOWN_TIMEOUT_MS) }),
       ])
-    } catch (err) { console.error('[riwaq] worker shutdown', err) }
+    } catch (err) { logError('process.worker_drain_failed', err) }
     finally { if (workerDeadline) clearTimeout(workerDeadline) }
     try {
       await sql.end({ timeout: 5 })
     } catch (err) {
-      console.error('[riwaq] error draining DB pool', err)
+      logError('process.db_drain_failed', err)
     }
     await closeRedis().catch(() => {})
     process.exit(0)
@@ -196,7 +221,7 @@ async function main() {
 // (e.g. from tests) must not start the server or run migrations as a side effect.
 if (import.meta.url === `file://${process.argv[1]}`) {
   main().catch((err) => {
-    console.error('[riwaq] failed to start', err)
+    logError('process.start_failed', err)
     process.exit(1)
   })
 }

@@ -4,6 +4,7 @@ import { db } from '../db/client'
 import { agentChannels, agents, channelEvents, channelSessions, conversations } from '../db/schema'
 import { decryptSecret, encryptSecret, encryptionEnabled } from '../lib/crypto'
 import { env } from '../env'
+import { checkRateLimit } from '../lib/rate-limit'
 import {
   deleteTelegramWebhook,
   getTelegramBot,
@@ -185,91 +186,71 @@ export async function conversationForChannel(input: {
   externalChatId: string
   externalUserId: string
   endUserId: string
+  visibility?: 'private' | 'group'
+  mode?: 'turn' | 'open' | 'reset'
 }): Promise<string> {
   return db.transaction(async (tx) => {
     const now = new Date()
-    const idleCutoff = now.getTime() - env.CHANNEL_SESSION_IDLE_MINUTES * 60_000
-    const [existing] = await tx
+    const visibility = input.visibility ?? 'private'
+    const mode = input.mode ?? 'turn'
+    const turnCount = mode === 'turn' ? 1 : 0
+    const identity = {
+      channelId: input.channelId,
+      externalChatId: input.externalChatId,
+      externalUserId: input.externalUserId,
+    }
+    const findSession = () => tx
       .select({
         id: channelSessions.id,
         conversationId: channelSessions.conversationId,
         turnCount: channelSessions.turnCount,
         updatedAt: channelSessions.updatedAt,
+        visibility: conversations.visibility,
+        endUserId: conversations.endUserId,
       })
       .from(channelSessions)
+      .innerJoin(conversations, eq(conversations.id, channelSessions.conversationId))
       .where(and(
-        eq(channelSessions.channelId, input.channelId),
-        eq(channelSessions.externalChatId, input.externalChatId),
-        eq(channelSessions.externalUserId, input.externalUserId),
+        eq(channelSessions.channelId, identity.channelId),
+        eq(channelSessions.externalChatId, identity.externalChatId),
+        eq(channelSessions.externalUserId, identity.externalUserId),
       ))
       .limit(1)
       .for('update')
-    if (existing) {
-      const rotate = existing.turnCount >= env.CHANNEL_SESSION_MAX_TURNS
-        || existing.updatedAt.getTime() <= idleCutoff
-      if (!rotate) {
-        await tx
-          .update(channelSessions)
-          .set({ turnCount: existing.turnCount + 1, updatedAt: now })
-          .where(eq(channelSessions.id, existing.id))
-        return existing.conversationId
-      }
-
-      const [conversation] = await tx
-        .insert(conversations)
-        .values({ agentId: input.agentId, endUserId: input.endUserId })
+    const createConversation = async () => {
+      const [conversation] = await tx.insert(conversations)
+        .values({ agentId: input.agentId, endUserId: input.endUserId, visibility })
         .returning({ id: conversations.id })
-      await tx
-        .update(channelSessions)
-        .set({ conversationId: conversation!.id, turnCount: 1, updatedAt: now })
-        .where(eq(channelSessions.id, existing.id))
       return conversation!.id
     }
+    let [existing] = await findSession()
+    if (!existing) {
+      const conversationId = await createConversation()
+      const [inserted] = await tx.insert(channelSessions)
+        .values({ ...identity, conversationId, turnCount, updatedAt: now })
+        .onConflictDoNothing({ target: [channelSessions.channelId, channelSessions.externalChatId, channelSessions.externalUserId] })
+        .returning({ id: channelSessions.id })
+      if (inserted) return conversationId
 
-    const [conversation] = await tx
-      .insert(conversations)
-      .values({ agentId: input.agentId, endUserId: input.endUserId })
-      .returning({ id: conversations.id })
-    const inserted = await tx
-      .insert(channelSessions)
-      .values({
-        channelId: input.channelId,
-        externalChatId: input.externalChatId,
-        externalUserId: input.externalUserId,
-        conversationId: conversation!.id,
-        turnCount: 1,
-        updatedAt: now,
-      })
-      .onConflictDoNothing({ target: [channelSessions.channelId, channelSessions.externalChatId, channelSessions.externalUserId] })
-      .returning({ conversationId: channelSessions.conversationId })
-    if (inserted[0]) return inserted[0].conversationId
+      // A concurrent first message created the session. Apply the same reset,
+      // visibility and turn-limit rules to the winning row under its lock.
+      await tx.delete(conversations).where(eq(conversations.id, conversationId))
+      ;[existing] = await findSession()
+      if (!existing) throw new Error('failed to establish channel conversation')
+    }
 
-    const [winner] = await tx
-      .select({ id: channelSessions.id, conversationId: channelSessions.conversationId, turnCount: channelSessions.turnCount })
-      .from(channelSessions)
-      .where(and(
-        eq(channelSessions.channelId, input.channelId),
-        eq(channelSessions.externalChatId, input.externalChatId),
-        eq(channelSessions.externalUserId, input.externalUserId),
-      ))
-      .limit(1)
-      .for('update')
-    await tx.delete(conversations).where(eq(conversations.id, conversation!.id))
-    if (!winner) throw new Error('failed to establish channel conversation')
-    await tx
-      .update(channelSessions)
-      .set({ turnCount: winner.turnCount + 1, updatedAt: now })
-      .where(eq(channelSessions.id, winner.id))
-    return winner.conversationId
+    // /new rotates only the conversation. The verified private session is also
+    // the delivery destination for reminders, even before the next chat turn.
+    const idleCutoff = now.getTime() - env.CHANNEL_SESSION_IDLE_MINUTES * 60_000
+    const rotate = mode === 'reset' || existing.visibility !== visibility || existing.endUserId !== input.endUserId
+      || (mode === 'turn' && (existing.turnCount >= env.CHANNEL_SESSION_MAX_TURNS || existing.updatedAt.getTime() <= idleCutoff))
+    if (mode === 'open' && !rotate) return existing.conversationId
+    const conversationId = rotate ? await createConversation() : existing.conversationId
+    await tx.update(channelSessions)
+      .set({ conversationId, turnCount: rotate ? turnCount : existing.turnCount + turnCount, updatedAt: now })
+      .where(eq(channelSessions.id, existing.id))
+    return conversationId
   })
-}
-
-async function resetChannelConversation(channelId: string, externalChatId: string, externalUserId: string) {
-  await db.delete(channelSessions).where(and(
-    eq(channelSessions.channelId, channelId),
-    eq(channelSessions.externalChatId, externalChatId),
-    eq(channelSessions.externalUserId, externalUserId),
-  ))
 }
 
 function command(text: string): 'start' | 'help' | 'new' | null {
@@ -298,6 +279,11 @@ export async function processChannelEvent(eventId: string): Promise<void> {
     .where(eq(channelEvents.id, eventId))
     .limit(1)
   if (!row || row.event.status === 'processed') return
+  if (row.channel.provider === 'whatsapp') {
+    const { processWhatsAppEvent } = await import('./whatsapp')
+    await processWhatsAppEvent(eventId)
+    return
+  }
   if (row.channel.provider !== 'telegram') throw new Error(`unsupported channel provider: ${row.channel.provider}`)
 
   const token = decryptSecret(row.channel.credential, row.channel.credentialEncrypted)
@@ -311,6 +297,10 @@ export async function processChannelEvent(eventId: string): Promise<void> {
     }
 
     const { message, externalChatId, externalUserId, fallbackEndUserId, displayName } = identity
+    const visibility = message.chat.type === 'private' ? 'private' : 'group'
+    // Start a clean group context after introducing the privacy boundary. Old
+    // group histories may contain answers generated with private memory access.
+    const sessionUserId = visibility === 'group' ? `group:${externalUserId}` : externalUserId
     const endUserId = await resolvePlatformUser({
       orgId: row.agent.orgId,
       provider: 'telegram',
@@ -321,32 +311,36 @@ export async function processChannelEvent(eventId: string): Promise<void> {
     let responseText = row.event.responseText
     if (!responseText) {
       const currentCommand = message.text ? command(message.text) : null
+      const session = {
+        channelId: row.channel.id, agentId: row.agent.id, externalChatId,
+        externalUserId: sessionUserId, endUserId, visibility,
+      } as const
       if (currentCommand === 'start' || currentCommand === 'help') {
+        if (visibility === 'private') await conversationForChannel({ ...session, mode: 'open' })
         responseText = `Hi! I’m ${row.agent.name}, powered by Riwaq. Send me a message and I’ll answer using my connected knowledge. Use /new to start a fresh conversation.`
       } else if (currentCommand === 'new') {
-        await resetChannelConversation(row.channel.id, externalChatId, externalUserId)
+        await conversationForChannel({ ...session, mode: 'reset' })
         responseText = 'Started a new conversation. What would you like to know?'
       } else if (!message.text) {
         responseText = 'I can currently respond to text messages. Support for more message types is coming later.'
       } else {
+        // Messaging workers bypass HTTP middleware. Share the same organization
+        // budget before creating a session, embedding, or calling the model.
+        const rate = await checkRateLimit(`org:${row.agent.orgId}`, env.RATE_LIMIT_PER_ORG, env.RATE_LIMIT_WINDOW_SECONDS)
+        if (!rate.allowed) throw new ChannelError(`Organization rate limit exceeded; retry in ${rate.retryAfter}s`, 429)
         const typing = startTelegramTyping(token, {
           chatId: externalChatId,
           messageThreadId: message.message_thread_id,
         })
         try {
-          const conversationId = await conversationForChannel({
-            channelId: row.channel.id,
-            agentId: row.agent.id,
-            externalChatId,
-            externalUserId,
-            endUserId,
-          })
+          const conversationId = await conversationForChannel(session)
           const prepared = await prepareChatTurn({
             agent: row.agent,
             endUserId,
             message: message.text,
             conversationId,
             requestKey: `channel:${eventId}`,
+            visibility,
           })
           responseText = (await runPrepared(prepared)).answer
         } finally {

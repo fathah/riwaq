@@ -795,7 +795,17 @@ pre {
 .message-feedback button:disabled { cursor: wait; opacity: .6; }
 .message-feedback > a { color: #525252; padding-left: 3px; font-size: 9px; }
 .message-feedback > small { color: var(--muted); font-size: 9px; }
-.message-feedback > .inline-error { width: 100%; color: #a12727; }
+.message-feedback ~ .inline-error { margin-top: 8px; }
+.private-correction { display: grid; gap: 8px; margin-top: 10px; border: 1px solid var(--line); border-radius: 6px; padding: 12px; font-size: 11px; line-height: 1.6; overflow-wrap: anywhere; }
+.private-correction small { color: #525252; font-size: 10px; }
+.private-correction p { margin: 0; white-space: pre-wrap; }
+.private-correction form { display: grid; gap: 10px; }
+.private-correction label > span { font-size: 11px; }
+.private-correction textarea { min-width: 0; padding: 8px; font-size: 12px; }
+.private-correction form > div, .private-correction > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px 14px; }
+.private-correction .button { min-height: 32px; padding: 7px 10px; font-size: 10px; }
+.private-correction button:disabled { opacity: .6; cursor: default; }
+.private-correction form small { margin-left: auto; font-variant-numeric: tabular-nums; }
 .chat-action-list { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
 .chat-action-list li { display: flex; gap: 6px; color: #525252; font-size: 10px; line-height: 1.5; }
 .chat-action-list li > span { flex-shrink: 0; color: #285941; }
@@ -815,3 +825,22 @@ pre {
   .reminder-repeat { font-size: 9px; }
   .message-content { max-width: calc(100% - 42px); }
 }
+
+.evaluation-panel { margin-top: 18px; scroll-margin-top: 16px; overflow-wrap: anywhere; font-size: 12px; }
+.evaluation-panel :is(label, select, textarea, input, fieldset) { min-width: 0; }
+.evaluation-panel :is(legend, label > span, summary) { font-size: 11px; font-weight: 700; }
+.evaluation-panel legend { padding: 0 0 10px; }
+.evaluation-panel summary { padding: 6px 0; line-height: 1.65; cursor: pointer; }
+.evaluation-panel .button { min-height: 36px; flex-shrink: 0; padding: 8px 12px; font-size: 11px; }
+.evaluation-panel .button:disabled { cursor: default; }
+.evaluation-panel .text-button { justify-self: start; }
+.evaluation-controls, .evaluation-paging, .evaluation-scores { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
+.evaluation-controls > label { flex: 1 1 260px; }
+.evaluation-history { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 14px; }
+.evaluation-scores { gap: 8px 24px; font-size: 11px; color: var(--muted); }
+.evaluation-scores strong { margin-left: 4px; color: var(--ink); font-size: 17px; font-variant-numeric: tabular-nums; }
+.evaluation-pair { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr)); gap: 12px; }
+.evaluation-result { display: grid; gap: 8px; border-top: 1px solid var(--line); margin-top: 12px; padding-top: 12px; }
+.evaluation-result p { margin: 0; white-space: pre-wrap; line-height: 1.65; }
+.evaluation-result b, .evaluation-result small { color: var(--muted); font-size: 10px; }
+.evaluation-result .workspace-status { margin-right: 5px; }

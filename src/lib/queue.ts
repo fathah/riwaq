@@ -1,4 +1,5 @@
-import { Queue, Worker, type Job } from 'bullmq'
+import { logError } from './log-error'
+import { Queue, Worker, type Job, type JobJsonRaw } from 'bullmq'
 import { redisEnabled } from './redis'
 import { env } from '../env'
 import { performIngest, markIngestFailed, ingestText } from '../services/ingest'
@@ -18,9 +19,30 @@ async function processQueuedChannelEvent(eventId: string): Promise<void> {
   await processChannelEvent(eventId)
 }
 
+async function processQueuedIngestion(payload: IngestPayload): Promise<void> {
+  const { processQueuedIngestion } = await import('../services/ingestion-jobs')
+  await processQueuedIngestion(payload)
+}
+
 const INGEST = 'ingest'
 const LEARN = 'learn'
 const CHANNEL = 'channel'
+const CHANNEL_MAX_ATTEMPTS = 6
+const localChannelAttempts = new Map<string, { attempts: number; failedAt: number; active: boolean }>()
+
+class ChannelWorker extends Worker {
+  protected override createJob(data: JobJsonRaw, jobId: string): Job {
+    const job = super.createJob(data, jobId)
+    // Upgrade legacy retention before BullMQ can fail a stalled job without
+    // entering our processor. This hook also covers its fast next-job path.
+    job.opts.removeOnFail = false
+    return job
+  }
+}
+
+function channelRetryAt(attempts: number, failedAt: number): number {
+  return failedAt + Math.min(3_600_000, 60_000 * 2 ** Math.max(0, attempts - 3))
+}
 
 // Give BullMQ a connection-options object (parsed from REDIS_URL) rather than an
 // ioredis instance — BullMQ manages its own connection (and the required
@@ -60,12 +82,12 @@ export async function enqueueIngest(p: IngestPayload): Promise<void> {
   if (!redisEnabled) {
     // Fire-and-forget fallback. ingestText already swallows failures, but guard the
     // promise so a bug there can never surface as an unhandled rejection.
-    void ingestText(p.documentId, p.knowledgeBaseId, p.text).catch((err) =>
-      console.error('[ingest] in-process ingest crashed', err),
+    void processQueuedIngestion(p).catch((err) =>
+      logError('queue.ingest_failed', err, { resourceId: p.documentId }),
     )
     return
   }
-  await getIngestQueue().add(INGEST, p, {
+  await getIngestQueue().add(INGEST, { documentId: p.documentId }, {
     attempts: 3, // ingestion is idempotent (delete+reinsert), so retries are safe
     backoff: { type: 'exponential', delay: 2000 },
     removeOnComplete: true,
@@ -96,18 +118,76 @@ export async function enqueueLearn(p: LearnPayload): Promise<void> {
  * The DB event makes polling replays and worker retries idempotent. */
 export async function enqueueChannelEvent(p: ChannelEventPayload): Promise<void> {
   if (!redisEnabled) {
-    void processQueuedChannelEvent(p.eventId).catch((err) =>
-      console.error('[channel] in-process event failed', p.eventId, err instanceof Error ? err.message : err),
-    )
+    const previous = localChannelAttempts.get(p.eventId)
+    if (previous && (previous.active || previous.attempts >= CHANNEL_MAX_ATTEMPTS || Date.now() < channelRetryAt(previous.attempts, previous.failedAt))) return
+    const state = { attempts: (previous?.attempts ?? 0) + 1, failedAt: 0, active: true }
+    localChannelAttempts.set(p.eventId, state)
+    void processQueuedChannelEvent(p.eventId).then(() => localChannelAttempts.delete(p.eventId)).catch((err) => {
+      state.failedAt = Date.now()
+      state.active = false
+      logError('queue.channel_failed', err, { resourceId: p.eventId })
+    })
     return
   }
-  await getChannelQueue().add(CHANNEL, p, {
+  const queue = getChannelQueue()
+  const existing = await queue.getJob(`channel-${p.eventId}`)
+  if (existing) {
+    const state = await existing.getState()
+    if (state !== 'failed') return
+    const attempts = Math.max(existing.attemptsMade, existing.attemptsStarted)
+    if (attempts >= CHANNEL_MAX_ATTEMPTS || Date.now() < channelRetryAt(attempts, existing.finishedOn ?? 0)) return
+    try {
+      // Keep the attempt counters: recovery adds one bounded attempt after the
+      // initial three BullMQ retries, rather than resetting a permanent failure.
+      await existing.retry('failed', { resetAttemptsMade: false, resetAttemptsStarted: false })
+    } catch (error) {
+      // Another replica may have moved this same failed job to waiting first.
+      const current = await existing.getState()
+      if (current === 'failed' || current === 'unknown') throw error
+    }
+    return
+  }
+  await queue.add(CHANNEL, p, {
     jobId: `channel-${p.eventId}`,
     attempts: 3,
     backoff: { type: 'exponential', delay: 2000 },
     removeOnComplete: true,
-    removeOnFail: 500,
+    // Retain the exhausted job and its counters until an operator retries it.
+    // Count eviction would let the DB recovery sweep create an endless new job.
+    removeOnFail: false,
   })
+}
+
+export async function channelEventQueueState(eventId: string) {
+  if (!redisEnabled) {
+    const state = localChannelAttempts.get(eventId)
+    return { queueState: state?.active ? 'active' : state ? 'failed' : 'missing', attempts: state?.attempts ?? 0,
+      automaticRetryExhausted: (state?.attempts ?? 0) >= CHANNEL_MAX_ATTEMPTS }
+  }
+  const job = await getChannelQueue().getJob(`channel-${eventId}`)
+  if (!job) return { queueState: 'missing', attempts: 0, automaticRetryExhausted: false }
+  const attempts = Math.max(job.attemptsMade, job.attemptsStarted)
+  return { queueState: await job.getState(), attempts, automaticRetryExhausted: attempts >= CHANNEL_MAX_ATTEMPTS }
+}
+
+/** Explicit operator retry resets the budget only for an idle failed job. */
+export async function retryChannelEvent(eventId: string): Promise<boolean> {
+  if (!redisEnabled) {
+    if (localChannelAttempts.get(eventId)?.active) return false
+    localChannelAttempts.delete(eventId)
+    await enqueueChannelEvent({ eventId })
+    return true
+  }
+  const job = await getChannelQueue().getJob(`channel-${eventId}`)
+  if (!job) { await enqueueChannelEvent({ eventId }); return true }
+  if (await job.getState() !== 'failed') return false
+  try { await job.retry('failed', { resetAttemptsMade: true, resetAttemptsStarted: true }) }
+  catch (error) {
+    const state = await job.getState()
+    if (state !== 'failed' && state !== 'unknown') return false
+    throw error
+  }
+  return true
 }
 
 /** Start BullMQ workers (no-op without Redis). Call once at boot. */
@@ -118,7 +198,7 @@ export function startWorkers(): void {
     INGEST,
     async (job: Job) => {
       const d = job.data as IngestPayload
-      await performIngest(d.documentId, d.knowledgeBaseId, d.text)
+      await processQueuedIngestion(d)
     },
     { connection: bullConnection() },
   )
@@ -126,22 +206,23 @@ export function startWorkers(): void {
     // Only give up (mark the document errored) once retries are exhausted.
     if (job && job.attemptsMade >= (job.opts.attempts ?? 1)) {
       const d = job.data as IngestPayload
-      console.error(`[queue] ingest ${d.documentId} failed permanently:`, err?.message)
-      await markIngestFailed(d.documentId).catch(() => {})
+      logError('queue.ingest_failed', err, { resourceId: d.documentId })
     }
   })
 
   const learnWorker = new Worker(LEARN, async (job: Job) => processLearn(job.data as LearnPayload), {
     connection: bullConnection(),
   })
-  learnWorker.on('failed', (job, err) => console.error('[queue] learn failed:', err?.message, job?.id))
+  learnWorker.on('failed', (job, err) => logError('queue.learn_failed', err, { resourceId: (job?.data as LearnPayload | undefined)?.userMessageId }))
 
-  const channelWorker = new Worker(
+  const channelWorker = new ChannelWorker(
     CHANNEL,
-    async (job: Job) => processQueuedChannelEvent((job.data as ChannelEventPayload).eventId),
+    async (job: Job) => {
+      await processQueuedChannelEvent((job.data as ChannelEventPayload).eventId)
+    },
     { connection: bullConnection() },
   )
-  channelWorker.on('failed', (job, err) => console.error('[queue] channel failed:', err?.message, job?.id))
+  channelWorker.on('failed', (job, err) => logError('queue.channel_failed', err, { resourceId: (job?.data as ChannelEventPayload | undefined)?.eventId }))
 
   workers = [ingestWorker, learnWorker, channelWorker]
   console.log('[queue] durable workers started (ingest, learn, channel)')

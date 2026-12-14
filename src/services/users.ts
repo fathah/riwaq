@@ -7,13 +7,21 @@ import {
   endUsers,
   memories,
   reminders,
+  knowledgeBases,
 } from '../db/schema'
+import { scheduledWorkflows } from '../db/schedules-schema'
+import { apiToolRuns } from '../db/api-tools-schema'
 
 export class UserIdentityConflict extends Error {
   status = 409
   constructor(public currentUserId: string) {
     super(`platform identity is already connected to user '${currentUserId}'`)
   }
+}
+
+export class UserMergeConflict extends Error {
+  status = 409
+  constructor(message: string) { super(message) }
 }
 
 export type PublicEndUser = {
@@ -179,6 +187,25 @@ export async function connectEndUser(input: {
     if (existing && existing.endUserId !== input.userId) {
       if (!input.mergeExisting) throw new UserIdentityConflict(existing.endUserId)
       mergedFrom = existing.endUserId
+      const runningSchedules = await tx.select({ leasedUntil: scheduledWorkflows.leasedUntil }).from(scheduledWorkflows)
+        .where(and(eq(scheduledWorkflows.orgId, input.orgId), inArray(scheduledWorkflows.endUserId, [mergedFrom, input.userId])))
+        .orderBy(scheduledWorkflows.id).for('update')
+      if (runningSchedules.some(row => row.leasedUntil && row.leasedUntil.getTime() > Date.now()))
+        throw new UserMergeConflict('Cannot merge customers while a scheduled workflow is processing; wait for its current run')
+      // Serialize against FK-backed task/action creation while moving ownership.
+      // An in-flight API effect or conflicting idempotency key needs operator
+      // resolution; deleting either journal could otherwise authorize a replay.
+      await tx.select({ id: endUsers.id }).from(endUsers)
+        .where(and(eq(endUsers.orgId, input.orgId), inArray(endUsers.id, [mergedFrom, input.userId])))
+        .orderBy(endUsers.id).for('update')
+      const actionRows = await tx.select({ owner: apiToolRuns.endUserId, agentId: apiToolRuns.agentId, key: apiToolRuns.key, status: apiToolRuns.status })
+        .from(apiToolRuns).where(and(eq(apiToolRuns.orgId, input.orgId), inArray(apiToolRuns.endUserId, [mergedFrom, input.userId])))
+        .for('update')
+      if (actionRows.some(row => row.status === 'processing'))
+        throw new UserMergeConflict('Cannot merge customers while an external API action is processing; resolve the action first')
+      const targetKeys = new Set(actionRows.filter(row => row.owner === input.userId).map(row => JSON.stringify([row.agentId, row.key])))
+      if (actionRows.some(row => row.owner === mergedFrom && targetKeys.has(JSON.stringify([row.agentId, row.key]))))
+        throw new UserMergeConflict('Cannot merge customers with conflicting external API idempotency keys; review the action journals first')
       const orgAgents = await tx.select({ id: agents.id }).from(agents).where(eq(agents.orgId, input.orgId))
       const agentIds = orgAgents.map((agent) => agent.id)
       if (agentIds.length > 0) {
@@ -203,6 +230,14 @@ export async function connectEndUser(input: {
           .set({ endUserId: input.userId, updatedAt: new Date() })
           .where(and(eq(memories.endUserId, mergedFrom), inArray(memories.agentId, agentIds)))
       }
+      await tx
+        .update(knowledgeBases)
+        .set({ endUserId: input.userId })
+        .where(and(eq(knowledgeBases.orgId, input.orgId), eq(knowledgeBases.endUserId, mergedFrom)))
+      await tx.update(scheduledWorkflows).set({ endUserId: input.userId, updatedAt: new Date() })
+        .where(and(eq(scheduledWorkflows.orgId, input.orgId), eq(scheduledWorkflows.endUserId, mergedFrom)))
+      await tx.update(apiToolRuns).set({ endUserId: input.userId })
+        .where(and(eq(apiToolRuns.orgId, input.orgId), eq(apiToolRuns.endUserId, mergedFrom)))
       await tx
         .update(reminders)
         .set({ endUserId: input.userId, updatedAt: new Date() })

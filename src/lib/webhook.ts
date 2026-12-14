@@ -1,6 +1,9 @@
 import { createHmac } from 'node:crypto'
 import { assertPublicUrl } from './url-guard'
 import { env } from './../env'
+import { publicDispatcher } from './guarded-fetch'
+const dispatcher = publicDispatcher(() => [])
+export async function closeWebhookDispatcher(): Promise<void> { await dispatcher.close() }
 
 // Signed outbound webhooks (reminder delivery). The payload is HMAC-signed so the
 // receiving org backend can verify it genuinely came from us and wasn't tampered
@@ -36,6 +39,8 @@ export async function postSignedWebhook(url: string, secret: string, payload: un
     body,
     redirect: 'error',
     signal: AbortSignal.timeout(env.REMINDER_WEBHOOK_TIMEOUT_MS),
-  })
+    dispatcher,
+  } as unknown as RequestInit)
+  await res.body?.cancel()
   return { ok: res.status >= 200 && res.status < 300, status: res.status }
 }

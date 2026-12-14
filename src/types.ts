@@ -5,5 +5,6 @@ export type AppEnv = {
     orgId: string
     adminScoped: boolean
     requestId: string
+    endUserId?: string
   }
 }
