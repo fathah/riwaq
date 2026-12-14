@@ -64,7 +64,7 @@ describe('operator master-key rotation', () => {
     const data = await fixture()
     const before = await values(data)
     const counts = await rotateStoredSecrets(sql, { oldKey, newKey, dryRun: true })
-    expect(counts).toEqual({ organizationLlm: 1, organizationWebhooks: 1, channelCredentials: 1, integrationSecrets: 1, ingestionSources: 1, legacyPlaintext: 0 })
+    expect(counts).toEqual({ systemProviderKeys: 0, organizationLlm: 1, organizationWebhooks: 1, channelCredentials: 1, integrationSecrets: 1, ingestionSources: 1, legacyPlaintext: 0 })
     expect(await values(data)).toEqual(before)
     expect(JSON.stringify(counts)).not.toContain('private')
   })

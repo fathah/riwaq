@@ -26,7 +26,7 @@ documentsRoute.use('*', orgAuth)
 // is clamped below the global body limit so a large file is never silently rejected
 // at the server boundary before this route's friendlier 413 can fire.
 const MULTIPART_OVERHEAD_BYTES = 64 * 1024
-const MAX_UPLOAD_BYTES = Math.min(
+const maxUploadBytes = () => Math.min(
   15 * 1024 * 1024,
   Math.max(0, env.MAX_BODY_BYTES - MULTIPART_OVERHEAD_BYTES),
 )
@@ -115,7 +115,7 @@ async function readUpload(c: Context<AppEnv>) {
     const body = await c.req.parseBody()
     const file = body['file']
     if (file instanceof File) {
-      if (file.size > MAX_UPLOAD_BYTES) throw new UploadTooLarge(`file exceeds ${MAX_UPLOAD_BYTES} bytes`)
+      if (file.size > maxUploadBytes()) throw new UploadTooLarge(`file exceeds ${maxUploadBytes()} bytes`)
       const buf = Buffer.from(await file.arrayBuffer())
       const name = ((typeof body['name'] === 'string' && body['name']) || file.name || 'upload').slice(0, MAX_NAME_LEN)
       const text = capText(await parseToText(file.name || name, file.type, buf))

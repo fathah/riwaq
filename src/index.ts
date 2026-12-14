@@ -3,6 +3,7 @@ import { serve } from '@hono/node-server'
 import { Hono } from 'hono'
 import { bodyLimit } from 'hono/body-limit'
 import { env } from './env'
+import { refreshSystemSettings } from './services/system-settings'
 import { checkEmbeddingIndex } from './services/embedding-index'
 import { migrate } from './db/migrate'
 import { sql } from './db/client'
@@ -66,7 +67,9 @@ app.onError((err, c) => {
 
 app.use('*', operations)
 // Reject oversized request bodies at the boundary before any handler buffers them.
-app.use('*', bodyLimit({ maxSize: env.MAX_BODY_BYTES, onError: (c) => c.json({ error: 'request body too large' }, 413) }))
+app.use('*', (c, next) => bodyLimit({
+  maxSize: env.MAX_BODY_BYTES, onError: ctx => ctx.json({ error: 'request body too large' }, 413),
+})(c, next))
 
 app.get('/', (c) => c.json({ name: 'riwaq', status: 'ok' }))
 app.get('/openapi.json', (c) => c.json(openApiDocument))
@@ -141,6 +144,7 @@ function errorMessage(err: unknown): string {
 
 async function main() {
   await migrate()
+  await refreshSystemSettings()
   await checkEmbeddingIndex(sql)
   const encryptedSecrets = await encryptLegacyLlmSecrets() + await encryptLegacyChannelSecrets() + await encryptLegacyWebhookSecrets()
   if (encryptedSecrets > 0) {
@@ -166,6 +170,38 @@ async function main() {
   // safe (FOR UPDATE SKIP LOCKED), so every replica may run it.
   startReminderScheduler()
 
+  // Other replicas and background workers pick up changes without an API restart.
+  let reminders = [env.REMINDER_SCHEDULER_ENABLED, env.REMINDER_POLL_INTERVAL_MS].join()
+  let schedules = [env.SCHEDULE_SCHEDULER_ENABLED, env.SCHEDULE_POLL_INTERVAL_MS].join()
+  let telegram = env.TELEGRAM_POLLING_ENABLED
+  let refreshing: Promise<void> | undefined
+  async function reconcile() {
+    await refreshSystemSettings()
+    const reminderConfig = [env.REMINDER_SCHEDULER_ENABLED, env.REMINDER_POLL_INTERVAL_MS].join()
+    if (reminders !== reminderConfig) {
+      await stopReminderScheduler()
+      startReminderScheduler()
+      reminders = reminderConfig
+    }
+    const scheduleConfig = [env.SCHEDULE_SCHEDULER_ENABLED, env.SCHEDULE_POLL_INTERVAL_MS].join()
+    if (schedules !== scheduleConfig) {
+      await stopScheduleScheduler()
+      startScheduleScheduler()
+      schedules = scheduleConfig
+    }
+    if (telegram !== env.TELEGRAM_POLLING_ENABLED) {
+      const enable = env.TELEGRAM_POLLING_ENABLED
+      if (enable) await startTelegramPolling()
+      else await stopTelegramPolling()
+      telegram = enable
+    }
+  }
+  const refreshTimer = setInterval(() => {
+    refreshing ??= reconcile().catch(err => logError('system.settings_refresh_failed', err))
+      .finally(() => { refreshing = undefined })
+  }, 5000)
+  refreshTimer.unref()
+
   const server = serve({ fetch: app.fetch, port: env.PORT }, (info) => {
     console.log(`[riwaq] listening on http://localhost:${info.port}`)
   })
@@ -177,6 +213,7 @@ async function main() {
   const shutdown = async (signal: string) => {
     if (closing) return
     closing = true
+    clearInterval(refreshTimer)
     console.log(`[riwaq] ${signal} received, shutting down`)
     let forceTimer: NodeJS.Timeout | undefined
     try {
@@ -204,7 +241,7 @@ async function main() {
     let workerDeadline: NodeJS.Timeout | undefined
     try {
       await Promise.race([
-        Promise.all([stopReminderScheduler(), stopLearningPublisher(), stopLearningJobs(), stopIngestionJobs(), stopScheduleScheduler(), stopWhatsAppRecovery(), stopTelegramPolling(), closeQueues(), closeGuardedFetch(), closeApiToolDispatcher(), closeWebhookDispatcher()]),
+        Promise.resolve(refreshing).then(() => Promise.all([stopReminderScheduler(), stopLearningPublisher(), stopLearningJobs(), stopIngestionJobs(), stopScheduleScheduler(), stopWhatsAppRecovery(), stopTelegramPolling(), closeQueues(), closeGuardedFetch(), closeApiToolDispatcher(), closeWebhookDispatcher()])),
         new Promise<never>((_, reject) => { workerDeadline = setTimeout(() => reject(new Error('Worker shutdown deadline exceeded; unfinished jobs remain recoverable')), env.SHUTDOWN_TIMEOUT_MS) }),
       ])
     } catch (err) { logError('process.worker_drain_failed', err) }

@@ -1,3 +1,4 @@
+import { readSystemSettings, updateSystemSettings, SettingsError } from '../services/system-settings'
 import { Hono } from 'hono'
 import { env } from '../env'
 import { adminAuth } from '../lib/admin-auth'
@@ -99,4 +100,19 @@ systemRoute.post('/admin/system/test-ai', adminAuth, async c => {
   ])
   c.header('Cache-Control', 'no-store')
   return c.json({ llm, embeddings })
+})
+
+systemRoute.get('/admin/system/settings', adminAuth, async c => {
+  c.header('Cache-Control', 'no-store')
+  return c.json(await readSystemSettings())
+})
+
+systemRoute.patch('/admin/system/settings', adminAuth, async c => {
+  c.header('Cache-Control', 'no-store')
+  try {
+    return c.json(await updateSystemSettings(await c.req.json().catch(() => null)))
+  } catch (error) {
+    if (error instanceof SettingsError) return c.json({ error: error.message }, error.status)
+    throw error
+  }
 })

@@ -191,7 +191,7 @@ describe('secret integration real-world journeys', () => {
   it('dry-runs and applies a master-key change across all five stores, restarts decryption under the new key and recovers to the prior key', async () => {
     const fixture = await maintenanceFixture(), before = await encryptedValues(fixture)
     const counts = await rotateStoredSecrets(maintenance.sql, { oldKey, newKey, dryRun: true })
-    expect(counts).toEqual({ organizationLlm: 1, organizationWebhooks: 1, channelCredentials: 1, integrationSecrets: 1, ingestionSources: 1, legacyPlaintext: 0 })
+    expect(counts).toEqual({ systemProviderKeys: 0, organizationLlm: 1, organizationWebhooks: 1, channelCredentials: 1, integrationSecrets: 1, ingestionSources: 1, legacyPlaintext: 0 })
     expect(await encryptedValues(fixture)).toEqual(before)
     expect(JSON.stringify(counts)).not.toMatch(/credential|private receipt/)
     expect(await rotateStoredSecrets(maintenance.sql, { oldKey, newKey, dryRun: false })).toEqual(counts)

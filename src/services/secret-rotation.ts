@@ -3,7 +3,7 @@ import type { Sql } from 'postgres'
 import { openSecretWithKey, parseSecretEncryptionKey, sealSecretWithKey } from '../lib/secret-envelope'
 
 export type SecretRotationOptions = { oldKey: string; newKey: string; dryRun: boolean }
-export type SecretRotationCounts = { organizationLlm: number; organizationWebhooks: number; channelCredentials: number;
+export type SecretRotationCounts = { systemProviderKeys: number; organizationLlm: number; organizationWebhooks: number; channelCredentials: number;
   integrationSecrets: number; ingestionSources: number; legacyPlaintext: number }
 
 function rotationKeys(oldValue: string, newValue: string): { oldKey: Buffer; newKey: Buffer } {
@@ -22,6 +22,7 @@ export function rotateSecretEnvelope(stored: string, oldValue: string, newValue:
 }
 
 const tables: Array<{ table: string; id: string; batch: number; columns: Array<{ value: string; flag?: string; count: keyof SecretRotationCounts }> }> = [
+  { table: 'system_settings', id: 'id', batch: 1, columns: [{ value: 'provider_keys', count: 'systemProviderKeys' }] },
   { table: 'organizations', id: 'id', batch: 25, columns: [
     { value: 'llm_api_key', flag: 'llm_api_key_encrypted', count: 'organizationLlm' },
     { value: 'webhook_secret', flag: 'webhook_secret_encrypted', count: 'organizationWebhooks' },
@@ -35,11 +36,11 @@ const tables: Array<{ table: string; id: string; batch: number; columns: Array<{
  * one wrong key, malformed record, or failed update rolls back all columns. */
 export async function rotateStoredSecrets(connection: Sql, options: SecretRotationOptions): Promise<SecretRotationCounts> {
   const { oldKey, newKey } = rotationKeys(options.oldKey, options.newKey)
-  const counts: SecretRotationCounts = { organizationLlm: 0, organizationWebhooks: 0, channelCredentials: 0, integrationSecrets: 0, ingestionSources: 0, legacyPlaintext: 0 }
+  const counts: SecretRotationCounts = { systemProviderKeys: 0, organizationLlm: 0, organizationWebhooks: 0, channelCredentials: 0, integrationSecrets: 0, ingestionSources: 0, legacyPlaintext: 0 }
   try {
     return await connection.begin(async tx => {
       await tx`SELECT pg_advisory_xact_lock(407192027)`
-      await tx.unsafe('LOCK TABLE organizations, agent_channels, integration_secrets, ingestion_jobs IN SHARE ROW EXCLUSIVE MODE')
+      await tx.unsafe('LOCK TABLE system_settings, organizations, agent_channels, integration_secrets, ingestion_jobs IN SHARE ROW EXCLUSIVE MODE')
       for (const specification of tables) {
         let cursor: string | null = null
         for (;;) {

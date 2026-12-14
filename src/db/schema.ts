@@ -21,6 +21,14 @@ import { env } from '../env'
 // re-embed. Never mix dimensions in one DB.
 export const EMBEDDING_DIM = env.EMBEDDING_DIM
 
+export const systemSettings = pgTable('system_settings', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  singleton: boolean('singleton').notNull().default(true).unique(),
+  revision: integer('revision').notNull().default(0),
+  overrides: jsonb('overrides').$type<Record<string, string | number | boolean>>().notNull().default({}),
+  providerKeys: text('provider_keys'),
+})
+
 export const organizations = pgTable('organizations', {
   id: uuid('id').primaryKey().defaultRandom(),
   name: text('name').notNull(),
