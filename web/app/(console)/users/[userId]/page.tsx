@@ -1,39 +1,40 @@
 import Link from 'next/link'
+import { directoryPage, pageSize } from '../../../../components/directory'
+import { WorkspacePagination } from '../../../../components/agent-workspace-navigation'
 import { notFound } from 'next/navigation'
-import { DeleteAgentMemoryModal, EditAgentMemoryModal } from '../../../../components/agent-memory-modals'
-import { AddUserIdentityModal, AddUserMemoryModal, DisconnectIdentityModal, EditUserModal } from '../../../../components/user-modals'
-import { getAgents, getUser, getUserMemories, RiwaqApiError } from '../../../../lib/riwaq'
-import type { Agent, EndUserDetail, UserMemory } from '../../../../lib/riwaq'
+import { DeleteAgentMemoryModal, EditAgentMemoryModal, ForgetAgentUserModal } from '../../../../components/agent-memory-modals'
+import { AddUserIdentityModal, AddUserMemoryModal, AddUserCollectionModal, DisconnectIdentityModal, EditUserModal } from '../../../../components/user-modals'
+import { getUser, getUserCollections, getUserMemories, RiwaqApiError } from '../../../../lib/riwaq'
+import type { EndUserDetail, UserMemory } from '../../../../lib/riwaq'
 
 function date(value: string): string {
   return new Date(value).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
 }
 
-export default async function UserPage({ params }: { params: Promise<{ userId: string }> }) {
+export default async function UserPage({ params, searchParams }: {
+  params: Promise<{ userId: string }>
+  searchParams: Promise<{ page?: string; collections?: string }>
+}) {
+  const query = await searchParams
+  const { page, offset } = directoryPage(query)
+  const collectionPage = directoryPage({ page: query.collections })
   const { userId: encodedUserId } = await params
   // Next keeps encoded dynamic path segments intact. Decode once before the API
   // client applies its own URL encoding (important for legacy `telegram:...` IDs).
   const userId = decodeURIComponent(encodedUserId)
   let detail: EndUserDetail
   let memories: UserMemory[]
-  let agents: Agent[]
+  let collections
   try {
     detail = await getUser(userId)
-    memories = await getUserMemories(userId)
-    agents = await getAgents()
+    memories = await getUserMemories(userId, offset, pageSize + 1)
+    collections = await getUserCollections(userId, collectionPage.offset, pageSize + 1)
   } catch (error) {
     if (error instanceof RiwaqApiError && error.status === 404) notFound()
     throw error
   }
   const { user, identities } = detail
   const path = `/users/${encodeURIComponent(user.id)}`
-  const memoryGroups = Array.from(memories.reduce((groups, memory) => {
-    const group = groups.get(memory.agentId) ?? { agentName: memory.agentName, rows: [] as UserMemory[] }
-    group.rows.push(memory)
-    groups.set(memory.agentId, group)
-    return groups
-  }, new Map<string, { agentName: string; rows: UserMemory[] }>()))
-
   return (
     <div className="page-content">
       <Link className="back-link" href="/users">← Users</Link>
@@ -48,7 +49,7 @@ export default async function UserPage({ params }: { params: Promise<{ userId: s
           <dl>
             <div><dt>Canonical ID</dt><dd><code>{user.id}</code></dd></div>
             <div><dt>Platform identities</dt><dd>{user.identityCount}</dd></div>
-            <div><dt>Agent memories</dt><dd>{user.memoryCount}</dd></div>
+            <div><dt>Personal memories</dt><dd>{user.memoryCount}</dd></div>
             <div><dt>Created</dt><dd>{date(user.createdAt)}</dd></div>
           </dl>
         </article>
@@ -64,19 +65,43 @@ export default async function UserPage({ params }: { params: Promise<{ userId: s
       </section>
 
       <section className="agent-memory-section">
-        <header className="section-action-header"><div><span className="eyebrow">Durable personalization</span><h3>User memory</h3><p>All memories for this user, grouped by the agent that can recall them.</p></div>{agents.length ? <AddUserMemoryModal userId={user.id} agents={agents} /> : null}</header>
-        {memories.length === 0 ? <div className="list-card"><div className="empty-state"><span>◇</span><h3>No memories for this user</h3><p>Agents can learn facts during conversations, or you can add one manually.</p></div></div> : memoryGroups.map(([agentId, group]) => (
-          <article className="memory-scope" key={agentId}>
-            <header><div><Link href={`/agents/${agentId}`}><strong>{group.agentName}</strong></Link><span>{group.rows.length} {group.rows.length === 1 ? 'fact' : 'facts'}</span></div></header>
-            <div className="list-card">{group.rows.map((memory) => (
-              <div className="row-item memory-row" key={memory.id}>
-                <span className="row-icon">M</span>
-                <div className="row-copy"><strong>{memory.fact}</strong><span>Updated {date(memory.updatedAt)}</span></div>
-                <div className="memory-row-actions"><EditAgentMemoryModal agentId={agentId} memory={memory} returnPath={path} /><DeleteAgentMemoryModal agentId={agentId} memory={memory} returnPath={path} /></div>
+        <header className="section-action-header">
+          <div><span className="eyebrow">Personal knowledge</span><h3>Customer documents</h3><p>Available to every agent during a private chat with this customer.</p></div>
+          <AddUserCollectionModal userId={user.id} />
+        </header>
+        <div className="list-card">
+          {!collections.length && <p className="compact-empty">No customer documents on this page.</p>}
+          {collections.slice(0, pageSize).map(kb => (
+            <Link className="row-item row-link" key={kb.id} href={`/knowledge/${kb.id}`}>
+              <strong className="row-copy">{kb.name}</strong><span className="row-open">Open collection →</span>
+            </Link>
+          ))}
+        </div>
+        <WorkspacePagination path={path} page={collectionPage.page} field="collections" filters={{ page: String(page) }} hasMore={collections.length > pageSize} />
+      </section>
+
+      <section className="agent-memory-section">
+        <header className="section-action-header">
+          <div><span className="eyebrow">Durable personalization</span><h3>Customer memory</h3><p>Every agent in this organization can use these facts in private chats with this customer.</p></div>
+          <div className="memory-row-actions">
+            {user.memoryCount > 0 && <ForgetAgentUserModal endUserId={user.id} />}
+            <AddUserMemoryModal userId={user.id} />
+          </div>
+        </header>
+        <div className="list-card">
+          {memories.length === 0 && <div className="empty-state"><h3>{page > 1 ? 'No more memories' : 'No memories yet'}</h3></div>}
+          {memories.slice(0, pageSize).map(memory => (
+            <div className="row-item memory-row" key={memory.id}>
+              <span className="row-icon">M</span>
+              <div className="row-copy">
+                <strong>{memory.fact}</strong>
+                <span>Updated {date(memory.updatedAt)}{memory.agentId && memory.agentName && <> · From <Link href={`/agents/${memory.agentId}`}>{memory.agentName}</Link></>}</span>
               </div>
-            ))}</div>
-          </article>
-        ))}
+              <div className="memory-row-actions"><EditAgentMemoryModal memory={memory} returnPath={path} /><DeleteAgentMemoryModal memory={memory} returnPath={path} /></div>
+            </div>
+          ))}
+        </div>
+        <WorkspacePagination path={path} page={page} filters={{ collections: String(collectionPage.page) }} hasMore={memories.length > pageSize} />
       </section>
     </div>
   )

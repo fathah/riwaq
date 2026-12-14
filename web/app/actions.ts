@@ -2,8 +2,9 @@
 
 import { revalidatePath } from 'next/cache'
 import { redirect } from 'next/navigation'
+import { createUserCollection } from '../lib/riwaq'
 import { clearDashboardSession, createDashboardSession, requireDashboardSession, setSelectedOrganizationId } from '../lib/auth'
-import { connectTelegram, connectUser, createAgent, createAgentMemory, createKnowledgeBase, createManagedOrganization, deleteAgentMemory, deleteKnowledgeDocument, disconnectAgentChannel, disconnectUserIdentity, forgetAgentUser, getManagedOrganizations, renameManagedOrganization, updateAgentInstructions, updateAgentMemory, updateOrganizationLlm, updateUser, uploadKnowledgeDocument } from '../lib/riwaq'
+import { connectTelegram, connectUser, createAgent, createAgentMemory, createKnowledgeBase, createManagedOrganization, deleteAgentMemory, deleteKnowledgeDocument, disconnectAgentChannel, disconnectUserIdentity, deleteUserMemory, forgetUserMemories, matchesWorkspace, saveUserMemory, getManagedOrganizations, renameManagedOrganization, updateAgentInstructions, updateAgentMemory, updateOrganizationLlm, updateUser, uploadKnowledgeDocument } from '../lib/riwaq'
 
 function field(formData: FormData, name: string): string {
   return String(formData.get(name) ?? '').trim()
@@ -15,6 +16,13 @@ function messageOf(error: unknown): string {
 
 function finish(path: string, kind: 'notice' | 'error', message: string): never {
   redirect(`${path}?${kind}=${encodeURIComponent(message)}`)
+}
+
+async function requireCurrentWorkspace(formData: FormData) {
+  await requireDashboardSession()
+  if (!(await matchesWorkspace(field(formData, 'workspaceId')))) {
+    finish('/overview', 'error', 'Workspace changed. Nothing was saved. Reopen the form in the intended organization.')
+  }
 }
 
 export async function loginAction(formData: FormData): Promise<void> {
@@ -29,7 +37,7 @@ export async function logoutAction(): Promise<void> {
 }
 
 export async function createAgentAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const name = field(formData, 'name')
   if (!name) finish('/agents', 'error', 'Agent name is required')
   const systemPrompt = field(formData, 'systemPrompt')
@@ -52,7 +60,7 @@ export async function createAgentAction(formData: FormData): Promise<void> {
 }
 
 export async function updateAgentInstructionsAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const agentId = field(formData, 'agentId')
   const systemPrompt = field(formData, 'systemPrompt')
   const path = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
@@ -79,62 +87,70 @@ function memoryReturnPath(formData: FormData, fallback: string): string {
 }
 
 export async function createAgentMemoryAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const agentId = field(formData, 'agentId')
   const fact = field(formData, 'fact')
   const scope = field(formData, 'scope')
   const endUserId = field(formData, 'endUserId')
   const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
   const path = memoryReturnPath(formData, fallback)
-  if (!agentId || !fact) finish(path, 'error', 'Agent and memory fact are required')
-  if (scope === 'user' && !endUserId) finish(path, 'error', 'End-user identity is required for user-specific memory')
+  if (!fact || !['user', 'agent'].includes(scope)) finish(path, 'error', 'Choose a memory scope and enter a fact')
+  if (scope === 'user' ? !endUserId : !agentId) finish(path, 'error', 'Choose who should use this memory')
   try {
-    await createAgentMemory(agentId, { fact, endUserId: scope === 'user' ? endUserId : null })
+    if (scope === 'user') await saveUserMemory(endUserId, fact)
+    else await createAgentMemory(agentId, { fact, endUserId: null })
   } catch (error) {
     finish(path, 'error', messageOf(error))
   }
-  revalidateAgentMemory(agentId)
+  if (agentId) revalidateAgentMemory(agentId)
+  if (endUserId) revalidatePath(`/users/${encodeURIComponent(endUserId)}`)
   revalidatePath(path)
   finish(path, 'notice', 'Memory added')
 }
 
 export async function updateAgentMemoryAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const agentId = field(formData, 'agentId')
   const memoryId = field(formData, 'memoryId')
+  const endUserId = field(formData, 'endUserId')
   const fact = field(formData, 'fact')
   const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
   const path = memoryReturnPath(formData, fallback)
-  if (!agentId || !memoryId || !fact) finish(path, 'error', 'Agent, memory, and fact are required')
+  if ((!agentId && !endUserId) || !memoryId || !fact) finish(path, 'error', 'Memory scope, ID and fact are required')
   try {
-    await updateAgentMemory(agentId, memoryId, fact)
+    if (endUserId) await saveUserMemory(endUserId, fact, memoryId)
+    else await updateAgentMemory(agentId, memoryId, fact)
   } catch (error) {
     finish(path, 'error', messageOf(error))
   }
-  revalidateAgentMemory(agentId)
+  if (agentId) revalidateAgentMemory(agentId)
+  if (endUserId) revalidatePath(`/users/${encodeURIComponent(endUserId)}`)
   revalidatePath(path)
   finish(path, 'notice', 'Memory updated')
 }
 
 export async function deleteAgentMemoryAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const agentId = field(formData, 'agentId')
   const memoryId = field(formData, 'memoryId')
+  const endUserId = field(formData, 'endUserId')
   const fallback = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
   const path = memoryReturnPath(formData, fallback)
-  if (!agentId || !memoryId) finish(path, 'error', 'Agent and memory are required')
+  if ((!agentId && !endUserId) || !memoryId) finish(path, 'error', 'Memory scope and ID are required')
   try {
-    await deleteAgentMemory(agentId, memoryId)
+    if (endUserId) await deleteUserMemory(endUserId, memoryId)
+    else await deleteAgentMemory(agentId, memoryId)
   } catch (error) {
     finish(path, 'error', messageOf(error))
   }
-  revalidateAgentMemory(agentId)
+  if (agentId) revalidateAgentMemory(agentId)
+  if (endUserId) revalidatePath(`/users/${encodeURIComponent(endUserId)}`)
   revalidatePath(path)
   finish(path, 'notice', 'Memory deleted')
 }
 
 export async function connectUserAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const userId = field(formData, 'userId')
   const displayName = field(formData, 'displayName')
   const provider = field(formData, 'provider')
@@ -144,23 +160,25 @@ export async function connectUserAction(formData: FormData): Promise<void> {
   const path = existingUserId ? `/users/${encodeURIComponent(existingUserId)}` : '/users'
   if (!userId) finish(path, 'error', 'Canonical user ID is required')
   if (Boolean(provider) !== Boolean(externalUserId)) finish(path, 'error', 'Provider and external user ID are required together')
+  if (provider === 'whatsapp' && !namespace) finish(path, 'error', 'WhatsApp Business Account ID is required')
+  let result
   try {
-    const result = await connectUser({
+    result = await connectUser({
       userId,
       ...(displayName ? { displayName } : {}),
       ...(provider ? { provider, externalUserId, namespace: namespace || 'default' } : {}),
       mergeExisting: formData.get('mergeExisting') === 'on',
     })
-    revalidatePath('/users')
-    revalidatePath(`/users/${encodeURIComponent(userId)}`)
-    finish(`/users/${encodeURIComponent(userId)}`, 'notice', result.mergedFrom ? `Identity linked; ${result.mergedFrom} was merged` : provider ? 'Identity linked' : 'User created')
   } catch (error) {
     finish(path, 'error', messageOf(error))
   }
+  revalidatePath('/users')
+  revalidatePath(`/users/${encodeURIComponent(userId)}`)
+  finish(`/users/${encodeURIComponent(userId)}`, 'notice', result.mergedFrom ? `Identity linked and ${result.mergedFrom} merged` : provider ? 'Identity linked' : 'User created')
 }
 
 export async function updateUserAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const userId = field(formData, 'userId')
   const path = userId ? `/users/${encodeURIComponent(userId)}` : '/users'
   if (!userId) finish('/users', 'error', 'User is required')
@@ -175,7 +193,7 @@ export async function updateUserAction(formData: FormData): Promise<void> {
 }
 
 export async function disconnectUserIdentityAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const userId = field(formData, 'userId')
   const identityId = field(formData, 'identityId')
   const path = userId ? `/users/${encodeURIComponent(userId)}` : '/users'
@@ -191,54 +209,74 @@ export async function disconnectUserIdentityAction(formData: FormData): Promise<
 }
 
 export async function forgetAgentUserAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const agentId = field(formData, 'agentId')
   const endUserId = field(formData, 'endUserId')
-  const path = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
-  if (!agentId || !endUserId) finish(path, 'error', 'Agent and end-user identity are required')
+  const path = agentId ? `/agents/${encodeURIComponent(agentId)}` : `/users/${encodeURIComponent(endUserId)}`
+  if (!endUserId) finish('/users', 'error', 'Customer identity is required')
   try {
-    await forgetAgentUser(agentId, endUserId)
+    await forgetUserMemories(endUserId)
   } catch (error) {
     finish(path, 'error', messageOf(error))
   }
-  revalidateAgentMemory(agentId)
+  if (agentId) revalidateAgentMemory(agentId)
+  if (endUserId) revalidatePath(`/users/${encodeURIComponent(endUserId)}`)
   finish(path, 'notice', `Forgot all memories for ${endUserId}`)
 }
 
 export async function connectTelegramAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const agentId = field(formData, 'agentId')
   const token = field(formData, 'token')
   const path = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
   if (!agentId || !token) finish('/agents', 'error', 'Agent and Telegram bot token are required')
+  let channel
   try {
-    const channel = await connectTelegram(agentId, token)
-    revalidatePath('/agents')
-    revalidatePath(path)
-    finish(path, 'notice', `Telegram bot ${channel.externalUsername ? `@${channel.externalUsername}` : channel.displayName} connected`)
+    channel = await connectTelegram(agentId, token)
   } catch (error) {
     finish(path, 'error', messageOf(error))
   }
+  revalidatePath('/agents')
+  revalidatePath(path)
+  finish(path, 'notice', `Telegram bot ${channel.externalUsername ? `@${channel.externalUsername}` : channel.displayName} connected`)
 }
 
 export async function disconnectChannelAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const agentId = field(formData, 'agentId')
   const channelId = field(formData, 'channelId')
   const path = agentId ? `/agents/${encodeURIComponent(agentId)}` : '/agents'
   if (!agentId || !channelId) finish('/agents', 'error', 'Channel is required')
   try {
     await disconnectAgentChannel(agentId, channelId)
-    revalidatePath('/agents')
-    revalidatePath(path)
-    finish(path, 'notice', 'Telegram bot disconnected')
   } catch (error) {
     finish(path, 'error', messageOf(error))
   }
+  revalidatePath('/agents')
+  revalidatePath(path)
+  finish(path, 'notice', 'Telegram bot disconnected')
+}
+
+export async function createUserCollectionAction(formData: FormData): Promise<void> {
+  await requireCurrentWorkspace(formData)
+  const userId = field(formData, 'userId')
+  const name = field(formData, 'name')
+  const path = `/users/${encodeURIComponent(userId)}`
+  if (!userId || !name) finish('/users', 'error', 'Customer and collection name are required')
+  let collection
+  try {
+    collection = await createUserCollection(userId, name)
+  } catch (error) {
+    finish(path, 'error', messageOf(error))
+  }
+  revalidatePath(path)
+  revalidatePath('/knowledge')
+  revalidatePath('/overview')
+  finish(`/knowledge/${collection.id}`, 'notice', 'Private customer collection created')
 }
 
 export async function createKnowledgeBaseAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const name = field(formData, 'name')
   if (!name) finish('/knowledge', 'error', 'Knowledge-base name is required')
   try {
@@ -252,7 +290,7 @@ export async function createKnowledgeBaseAction(formData: FormData): Promise<voi
 }
 
 export async function uploadKnowledgeAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const knowledgeBaseId = field(formData, 'knowledgeBaseId')
   const path = `/knowledge/${encodeURIComponent(knowledgeBaseId)}`
   if (!knowledgeBaseId) finish('/knowledge', 'error', 'Knowledge base is required')
@@ -281,7 +319,7 @@ export async function uploadKnowledgeAction(formData: FormData): Promise<void> {
 }
 
 export async function deleteKnowledgeDocumentAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const knowledgeBaseId = field(formData, 'knowledgeBaseId')
   const documentId = field(formData, 'documentId')
   const path = `/knowledge/${encodeURIComponent(knowledgeBaseId)}`
@@ -298,7 +336,7 @@ export async function deleteKnowledgeDocumentAction(formData: FormData): Promise
 }
 
 export async function updateLlmAction(formData: FormData): Promise<void> {
-  await requireDashboardSession()
+  await requireCurrentWorkspace(formData)
   const input: Record<string, string> = {}
   for (const name of ['provider', 'baseUrl', 'model', 'apiKey']) {
     const value = field(formData, name)
@@ -326,7 +364,7 @@ export async function switchOrganizationAction(formData: FormData): Promise<void
   finish('/overview', 'notice', `Switched to ${selected.name}`)
 }
 
-export type CreateOrganizationState = { error?: string; apiKey?: string; organizationName?: string }
+export type CreateOrganizationState = { error?: string; apiKey?: string; organizationName?: string; organizationId?: string }
 
 export async function createOrganizationAction(
   _state: CreateOrganizationState,
@@ -337,9 +375,8 @@ export async function createOrganizationAction(
   if (!name) return { error: 'Organization name is required' }
   try {
     const organization = await createManagedOrganization(name)
-    await setSelectedOrganizationId(organization.id)
     revalidatePath('/', 'layout')
-    return { apiKey: organization.apiKey, organizationName: organization.name }
+    return { apiKey: organization.apiKey, organizationName: organization.name, organizationId: organization.id }
   } catch (error) {
     return { error: messageOf(error) }
   }

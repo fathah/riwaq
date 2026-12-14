@@ -1,4 +1,4 @@
-# Private reminder delivery checks
+# Private channel and reminder checks
 
 The automated tests simulate provider traffic. Use this checklist when an operator is ready to send real messages to a private test account. Record each channel separately. A successful API response records provider acceptance. Check the recipient's device to confirm arrival.
 
@@ -42,6 +42,21 @@ The automated tests simulate provider traffic. Use this checklist when an operat
 
 - [ ] With an approved utility template configured, request a one-off reminder at least 25 hours ahead. Leave the private chat idle for the entire interval so another inbound message cannot reopen the service window. Confirm the template, language, body and private recipient on the device. Verify the delivery audit as above.
 - [ ] On a test agent without a template or another delivery route, request the same delay in chat. Confirm the agent reports the missing route and no reminder is scheduled. The operator API allows staging reminders before delivery is available, so use chat for this check.
+
+## Check a customer handoff
+
+Use only approved staging identities after completing the individual reminder
+checks. Link the tester's Telegram ID and WhatsApp number to one staging
+customer as described in the [linking guide](organization-customers.md).
+
+1. In a private Telegram chat with Sales, ask it to remember a fictional phone
+   order with a unique reference. Confirm that reference appears under **Users**.
+2. Ask Returns in a private WhatsApp chat about the previous order without
+   naming it. Confirm the reference and ensure the Sales-only procedure is absent.
+3. Repeat with a second test customer and a separate staging organization using
+   the same canonical ID. Neither should receive the previous reference.
+4. Delete the test fact and open new private conversations. Check that the
+   saved record is gone. Remove the staging links and documents after testing.
 
 ## Record and clean up
 

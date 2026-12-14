@@ -23,7 +23,7 @@ const { db, sql } = await import('../src/db/client')
 const { agentChannels, channelEvents, channelSessions, chunks, conversations, documents, endUserIdentities, memories, messages, reminderDeliveries, reminders } = await import('../src/db/schema')
 const { decryptSecret } = await import('../src/lib/crypto')
 const { processChannelEvent } = await import('../src/services/channels')
-const { recoverWhatsAppEvents } = await import('../src/services/whatsapp')
+const { privateWhatsAppDestination, recoverWhatsAppEvents } = await import('../src/services/whatsapp')
 const { recoverUnfinishedEvents, startTelegramPolling, stopTelegramPolling } = await import('../src/services/telegram-polling')
 const { processPendingIngestionJob } = await import('../src/services/ingestion-jobs')
 const { runReminderTick } = await import('../src/services/reminders')
@@ -98,14 +98,15 @@ async function acceptedEvent(fixture: Fixture, eventId: string) {
   return event
 }
 
-async function intake(fixture: Fixture, text: string, options: { id?: string; group?: string; sender?: string; timestamp?: number; secret?: string } = {}) {
+async function intake(fixture: Fixture, text: string, options: { id?: string; group?: string; sender?: string; phone?: string; timestamp?: number; secret?: string } = {}) {
   const id = options.id ?? String(++serial)
   const sender = options.sender ?? fixture.sender
   if (fixture.provider === 'whatsapp') {
     const raw = JSON.stringify({ object: 'whatsapp_business_account', entry: [{ id: account, changes: [{ field: 'messages', value: {
       messaging_product: 'whatsapp', metadata: { phone_number_id: fixture.phone },
       contacts: [{ user_id: sender, profile: { name: 'Journey customer' } }],
-      messages: [{ id, from_user_id: sender, timestamp: String(options.timestamp ?? Math.floor(Date.now() / 1000)),
+      messages: [{ id, from_user_id: sender, ...(options.phone ? { from: options.phone } : {}),
+        timestamp: String(options.timestamp ?? Math.floor(Date.now() / 1000)),
         ...(options.group ? { group_id: options.group } : {}), type: 'text', text: { body: text } }],
     } }] }] })
     const signature = 'sha256=' + createHmac('sha256', options.secret ?? fixture.appSecret).update(raw).digest('hex')
@@ -209,7 +210,98 @@ afterAll(async () => {
   }
 })
 
+it('recalls one linked phone order across channels and agents only for the right business and customer', async () => {
+  const sales = await setup('telegram')
+  const otherAgent = await api('POST', '/agents', sales.key, { name: 'Returns' })
+  const phone = '919876543210'
+  const sender = 'IN.123456789'
+  const attach = async (agentId: string): Promise<Fixture> => {
+    const businessPhone = `170000000${++serial}`
+    const token = `journey-access-token-${serial}-123456789`
+    const connected = await api('POST', `/agents/${agentId}/channels/whatsapp`, sales.key, {
+      phoneNumberId: businessPhone, businessAccountId: account, accessToken: token,
+      appSecret: sales.appSecret, verifyToken: verificationToken,
+    })
+    expect(connected.status).toBe(201)
+    return { ...sales, provider: 'whatsapp', sender, agentId, channelId: connected.data.id, phone: businessPhone, token }
+  }
+  const whatsapp = await attach(sales.agentId)
+  const returns = await attach(otherAgent.data.agent.id)
+  const bind = { userId: sales.customer, provider: 'whatsapp', namespace: account, externalUserId: '+' + phone }
+  expect((await api('POST', '/users/connect', sales.key, bind)).data.identity.externalUserId).toBe(phone)
+  const fact = 'Ordered mobile phone SKU-725 for delivery next week.'
+  const sop = 'SALES_ONLY_SOP_199'
+  await upload(sales, sop, false)
+  boundary.complete.mockResolvedValueOnce(action('remember_fact', { fact })).mockResolvedValueOnce(answer('Order recorded.'))
+  await deliver(sales, 'Please remember my mobile phone order.')
+  await deliver(whatsapp, 'Which phone did I order?', { phone })
+  expect(boundary.complete.mock.calls.at(-1)![0].system).toContain(fact)
+  expect(boundary.complete.mock.calls.at(-1)![0].system).toContain(sop)
+  await deliver(returns, 'Which phone can I return?', { phone })
+  expect(boundary.complete.mock.calls.at(-1)![0].system).toContain(fact)
+  expect(boundary.complete.mock.calls.at(-1)![0].system).not.toContain(sop)
+  expect((await conversationRows(returns))[0]!.conversation.endUserId).toBe(sales.customer)
+  const linked = await api('GET', '/users/' + sales.customer, sales.key)
+  expect(linked.data.identities).toHaveLength(2)
+
+  await deliver(returns, 'What is my order?', { sender: 'IN.987654321' })
+  expect(JSON.stringify(boundary.complete.mock.calls.at(-1))).not.toContain(fact)
+  const stranger = await setup('whatsapp', { link: false })
+  expect((await api('POST', '/users/connect', stranger.key, bind)).status).toBe(200)
+  await deliver(stranger, 'What is my order?', { phone, sender })
+  expect((await conversationRows(stranger))[0]!.conversation.endUserId).toBe(sales.customer)
+  expect(JSON.stringify(boundary.complete.mock.calls.at(-1))).not.toContain(fact)
+  expect(JSON.stringify(boundary.complete.mock.calls.at(-1))).not.toContain(sop)
+
+  // Two explicit links that disagree must not be silently merged or used for delivery.
+  const destination = { orgId: sales.orgId, agentId: returns.agentId, endUserId: sales.customer }
+  expect((await privateWhatsAppDestination(destination))?.chatId).toBe(phone)
+  await link(returns, 'different-owner')
+  expect(await privateWhatsAppDestination(destination)).toBeNull()
+  const before = outbound('whatsapp').length
+  const generations = boundary.complete.mock.calls.length
+  const conflicting = await deliver(returns, 'What is my order?', { phone })
+  expect(outbound('whatsapp')).toHaveLength(before)
+  expect(boundary.complete).toHaveBeenCalledTimes(generations)
+  expect((await acceptedEvent(returns, conflicting.id))?.lastError).toContain('skipped')
+})
+
 for (const provider of ['whatsapp', 'telegram'] as const) describe(`${provider} real customer journeys`, () => {
+  it('retains the same verified sender when an operator merges a queued message into a CRM profile', async () => {
+    const fixture = await setup(provider, { link: false })
+    const queued = await intake(fixture, 'What is the status of my order?')
+    await link(fixture, fixture.customer, true)
+    await processChannelEvent(queued.event!.id)
+    expect((await conversationRows(fixture))[0]?.conversation.endUserId).toBe(fixture.customer)
+    expect((await acceptedEvent(fixture, queued.id))?.senderIdentityId).toBe(queued.event!.senderIdentityId)
+    expect(outbound(provider)).toHaveLength(1)
+  })
+
+  it('never forwards queued questions or cached answers after disconnect and reassignment', async () => {
+    const fixture = await setup(provider)
+    const old = await intake(fixture, 'Tell me about my last order.')
+    boundary.complete.mockResolvedValueOnce(answer('Private receipt R77.'))
+    failSendAttempt = 1
+    await expect(processChannelEvent(old.event!.id)).rejects.toThrow()
+    const queued = await intake(fixture, 'Please help with private order R77.')
+    const disconnect = await api('DELETE', `/users/${fixture.customer}/identities/${old.event!.senderIdentityId}`, fixture.key)
+    expect(disconnect.status).toBe(200)
+    await link(fixture, 'other-customer')
+    failSendAttempt = 0
+    await processChannelEvent(old.event!.id)
+    await processChannelEvent(queued.event!.id)
+    expect(outbound(provider)).toHaveLength(1)
+    expect(boundary.complete).toHaveBeenCalledTimes(1)
+    for (const blocked of [old, queued]) {
+      expect(await acceptedEvent(fixture, blocked.id)).toMatchObject({
+        status: 'processed', lastError: expect.stringContaining('skipped'),
+      })
+    }
+    await deliver(fixture, 'New question from the new owner.')
+    expect(outbound(provider)).toHaveLength(2)
+    expect(JSON.stringify(boundary.complete.mock.calls.at(-1))).not.toContain('R77')
+  })
+
   it('drops a disconnected reminder destination and starts a clean conversation after reassignment', async () => {
     const fixture = await setup(provider, { template: true })
     boundary.complete.mockResolvedValueOnce(action('create_reminder', {

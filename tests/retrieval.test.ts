@@ -1,8 +1,10 @@
 import { beforeAll, afterAll, describe, it, expect } from 'vitest'
+import { inArray } from 'drizzle-orm'
 import { app } from '../src/index'
+import { env } from '../src/env'
 import { migrate } from '../src/db/migrate'
 import { db, sql } from '../src/db/client'
-import { documents, chunks } from '../src/db/schema'
+import { documents, chunks, organizations } from '../src/db/schema'
 import { searchChunks } from '../src/services/retrieve'
 
 // 8-dim vectors (EMBEDDING_DIM=8 in the test env). One-hot vectors are unit-norm,
@@ -36,6 +38,40 @@ afterAll(async () => {
 })
 
 describe('retrieval', () => {
+  it('finds the permitted SOP and policy even when other tenants dominate a narrow ANN window', async () => {
+    const org = (await api('POST', '/organizations', 'test-admin-token', { name: 'narrow-ann' })).json
+    const other = (await api('POST', '/organizations', 'test-admin-token', { name: 'ann-noise' })).json
+    const prior = env.RETRIEVAL_HNSW_EF_SEARCH
+    try {
+      const sales = (await api('POST', '/agents', org.apiKey, { name: 'Sales' })).json
+      const support = (await api('POST', '/agents', org.apiKey, { name: 'Support' })).json
+      const shared = (await api('POST', '/knowledge-bases', org.apiKey, { name: 'Company policy' })).json
+      const unrelated = (await api('POST', '/knowledge-bases', other.apiKey, { name: 'Other company policy' })).json
+      for (const kbId of [unrelated.id, support.privateKbId]) {
+        const [doc] = await db
+          .insert(documents)
+          .values({ knowledgeBaseId: kbId, name: 'Noise', status: 'ready' })
+          .returning()
+        await db.insert(chunks).values(
+          Array.from({ length: 128 }, () => ({
+            documentId: doc!.id,
+            knowledgeBaseId: kbId,
+            content: 'Inaccessible match',
+            embedding: oneHot(0),
+          })),
+        )
+      }
+      await seedChunk(sales.privateKbId, [0.8, 0.2, 0, 0, 0, 0, 0, 0], 'Sales SOP')
+      await seedChunk(shared.id, [0.7, 0.3, 0, 0, 0, 0, 0, 0], 'Organization policy')
+      env.RETRIEVAL_HNSW_EF_SEARCH = 1
+      const hits = await searchChunks(sales.agent.id, oneHot(0), 6)
+      expect(hits.map((hit) => hit.content)).toEqual(['Sales SOP', 'Organization policy'])
+    } finally {
+      env.RETRIEVAL_HNSW_EF_SEARCH = prior
+      await db.delete(organizations).where(inArray(organizations.id, [org.id, other.id]))
+    }
+  })
+
   it('returns chunks ordered by similarity, drops sub-threshold, and stays within the agent’s KB set', async () => {
     const org = (await api('POST', '/organizations', 'test-admin-token', { name: 'retrieval-org' })).json
     const agentA = (await api('POST', '/agents', org.apiKey, { name: 'a' })).json

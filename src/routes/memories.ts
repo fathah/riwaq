@@ -7,29 +7,70 @@ import { orgAuth } from '../middleware/auth'
 import {
   createMemory,
   deleteMemory,
+  forgetCustomerMemories,
   forgetUserMemories,
   listMemories,
   updateMemory,
 } from '../services/memory'
 import type { AppEnv } from '../types'
-import { ensureEndUser } from '../services/users'
+import { ensureEndUser, getEndUser } from '../services/users'
 
 export const memoriesRoute = new Hono<AppEnv>()
 memoriesRoute.use('*', orgAuth)
 
 const factSchema = z.string().trim().min(1).max(1000)
-const createSchema = z.object({
-  fact: factSchema,
-  endUserId: z.string().trim().min(1).max(500).nullable().optional(),
-})
+// A misspelled customer field must never turn a personal fact into an agent-wide one.
+const createSchema = z
+  .object({
+    fact: factSchema,
+    endUserId: z.string().trim().min(1).max(500).nullable().optional(),
+  })
+  .strict()
 const updateSchema = z.object({ fact: factSchema })
 const forgetSchema = z.string().trim().min(1).max(500)
+
+// A business can seed customer context before any agent has been created.
+// The URL supplies the customer and orgAuth supplies the organization.
+const customerFact = z.object({ fact: factSchema }).strict()
+memoriesRoute.post('/users/:userId/memories', async (c) => {
+  const owner = { orgId: c.get('orgId'), endUserId: c.req.param('userId') }
+  const parsed = customerFact.safeParse(await c.req.json().catch(() => null))
+  if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400)
+  if (!(await getEndUser(owner.orgId, owner.endUserId))) return c.json({ error: 'user not found' }, 404)
+  return c.json(await createMemory({ ...owner, fact: parsed.data.fact }), 201)
+})
+
+memoriesRoute.patch('/users/:userId/memories/:memoryId', async (c) => {
+  const owner = { orgId: c.get('orgId'), endUserId: c.req.param('userId') }
+  const id = c.req.param('memoryId')
+  if (!isUuid(id)) return c.json({ error: 'memory not found' }, 404)
+  const parsed = customerFact.safeParse(await c.req.json().catch(() => null))
+  if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400)
+  const updated = await updateMemory(owner, id, parsed.data.fact)
+  if (!updated) return c.json({ error: 'memory not found' }, 404)
+  return c.json(updated)
+})
+
+memoriesRoute.delete('/users/:userId/memories/:memoryId', async (c) => {
+  const owner = { orgId: c.get('orgId'), endUserId: c.req.param('userId') }
+  const id = c.req.param('memoryId')
+  if (!isUuid(id) || !(await deleteMemory(owner, id))) return c.json({ error: 'memory not found' }, 404)
+  return c.json({ ok: true })
+})
+
+memoriesRoute.delete('/users/:userId/memories', async (c) => {
+  const owner = { orgId: c.get('orgId'), endUserId: c.req.param('userId') }
+  if (!(await getEndUser(owner.orgId, owner.endUserId))) return c.json({ error: 'user not found' }, 404)
+  return c.json({ ok: true, deleted: await forgetCustomerMemories(owner) })
+})
 
 memoriesRoute.get('/agents/:id/memories', async (c) => {
   const agent = await getAgentInOrg(c.req.param('id'), c.get('orgId'))
   if (!agent) return c.json({ error: 'agent not found' }, 404)
   const { limit, offset } = pageParams((name) => c.req.query(name))
-  return c.json(await listMemories(agent.id, limit, offset))
+  const scope = c.req.query('scope') ?? 'all'
+  if (scope !== 'all' && scope !== 'agent') return c.json({ error: 'invalid memory scope' }, 400)
+  return c.json(await listMemories(agent.id, limit, offset, scope))
 })
 
 memoriesRoute.post('/agents/:id/memories', async (c) => {

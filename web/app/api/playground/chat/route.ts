@@ -1,8 +1,9 @@
 import { NextResponse } from 'next/server'
 import { isDashboardAuthenticated } from '../../../../lib/auth'
-import { chatWithAgent, RiwaqApiError } from '../../../../lib/riwaq'
+import { chatWithAgent, RiwaqApiError, matchesWorkspace } from '../../../../lib/riwaq'
 
 type PlaygroundRequest = {
+  workspaceId?: unknown
   agentId?: unknown
   conversationId?: unknown
   message?: unknown
@@ -29,6 +30,7 @@ export async function POST(request: Request) {
   }
 
   try {
+    if (!(await matchesWorkspace(body?.workspaceId))) return NextResponse.json({ error: 'Workspace changed. Reopen the Playground.' }, { status: 409 })
     const result = await chatWithAgent(agentId, { message, ...(conversationId ? { conversationId } : {}), ...(timezone ? { timezone } : {}) })
     return NextResponse.json(result)
   } catch (error) {

@@ -80,7 +80,12 @@ export async function saveFeedback(input: FeedbackInput) {
 const readableSource = (agentId: string, endUserId: string) => sql`
   d.status = 'ready' AND kb.org_id = a.org_id AND (
     (kb.end_user_id IS NULL AND (NOT kb.is_default OR kb.agent_id = ${agentId}))
-    OR (kb.agent_id = ${agentId} AND kb.end_user_id = ${endUserId})
+    OR kb.end_user_id = ${endUserId}
+  ) AND (d.source <> 'learned' OR EXISTS (
+    SELECT 1 FROM learned_answers la WHERE la.promoted_document_id = d.id
+      AND la.status = 'approved' AND la.reviewed_at IS NOT NULL
+      AND kb.is_default AND la.org_id = kb.org_id AND la.agent_id = kb.agent_id
+  )
   )`
 
 export async function checkFeedback(orgId: string, row: FeedbackTarget, revision: string) {

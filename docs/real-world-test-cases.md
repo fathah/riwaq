@@ -1,7 +1,7 @@
 # Real-world action test cases
 
-These 44 automated journeys provide four cases for each of eleven important
-action areas. They run against disposable PostgreSQL/pgvector databases. Routes,
+These automated journeys cover eleven action areas and run against disposable
+PostgreSQL/pgvector databases. Routes,
 identity checks, agent tools, durable journals and workers use the application
 implementation. Controlled model, embedding and messaging/API endpoints make
 success, outages and ambiguous responses repeatable without sending real customer
@@ -84,7 +84,7 @@ Implementation: [customer data journeys](../tests/customer-data.scenarios.test.t
 | Case | Real-world journey | Required outcome |
 | --- | --- | --- |
 | C1 | Alice and Bob upload private account statements using token-only authentication. | Accepted text is encrypted in the outbox, real HTTP embedding/indexing makes only owned data searchable, and group/anonymous scopes cannot retrieve it. |
-| C2 | Sales and support agents share company policy while holding separate agent and customer collections. | Retrieval combines exactly the intended organization, agent and customer sources; another agent/customer/tenant stays excluded. |
+| C2 | One customer asks Sales and Support about company policy and an invoice. | Both agents can retrieve the policy and that customer's files. Each sees its own procedures. Other customers, groups and other businesses cannot retrieve the invoice. |
 | C3 | A Telegram customer is linked to their CRM identity after uploading receipts and saving preferences. | Receipts and memories follow the canonical identity; the old identity and another customer lose access without losing the owned data. |
 | C4 | A private upload encounters a provider outage, an operator retries it, and the customer deletes it. | Pending source remains encrypted and quota-reserved; only the operator can retry; successful deletion removes chunks/source and releases capacity for a replacement. |
 

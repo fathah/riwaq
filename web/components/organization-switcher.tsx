@@ -3,14 +3,15 @@
 import { KeyboardEvent, useEffect, useRef, useState } from 'react'
 import { switchOrganizationAction } from '../app/actions'
 import type { ManagedOrganization } from '../lib/riwaq'
+type Option = Pick<ManagedOrganization, 'id' | 'name'>
 
-export function OrganizationSwitcher({ activeId, organizations }: { activeId: string; organizations: ManagedOrganization[] }) {
+export function OrganizationSwitcher({ activeId, organizations }: { activeId: string; organizations: Option[] }) {
   const [open, setOpen] = useState(false)
   const rootRef = useRef<HTMLFormElement>(null)
   const triggerRef = useRef<HTMLButtonElement>(null)
   const inputRef = useRef<HTMLInputElement>(null)
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([])
-  const active = organizations.find((organization) => organization.id === activeId) ?? organizations[0]
+  const active = organizations.find((organization) => organization.id === activeId)
 
   useEffect(() => {
     function closeOnOutsideClick(event: PointerEvent) {
@@ -35,7 +36,7 @@ export function OrganizationSwitcher({ activeId, organizations }: { activeId: st
     requestAnimationFrame(() => optionRefs.current[activeIndex]?.focus())
   }, [activeId, open, organizations])
 
-  function selectOrganization(organization: ManagedOrganization) {
+  function selectOrganization(organization: Option) {
     setOpen(false)
     if (organization.id === activeId || !inputRef.current) {
       triggerRef.current?.focus()

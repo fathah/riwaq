@@ -121,7 +121,7 @@ const schema = z.object({
   // Cap total characters of prior-turn history injected into a prompt (token guard;
   // applies to DB history and client-supplied OpenAI history alike).
   HISTORY_CHAR_BUDGET: z.coerce.number().int().positive().default(8_000),
-  // Bound long-term memory rows per (agent, end user) so memory can't grow forever.
+  // Bound long-term memory rows per organization customer, across all agents.
   MEMORY_MAX_PER_USER: z.coerce.number().int().positive().default(500),
   AGENT_TOOLS_ENABLED: z.enum(['0', '1', 'true', 'false']).default('1').transform(v => v === '1' || v === 'true'),
   AGENT_MAX_TOOL_ROUNDS: z.coerce.number().int().min(1).max(8).default(4),

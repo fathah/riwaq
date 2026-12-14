@@ -1,7 +1,8 @@
-import { and, inArray, eq, isNull, or, sql, cosineDistance } from 'drizzle-orm'
+import { and, eq, ne, or, sql, cosineDistance } from 'drizzle-orm'
 import { db } from '../db/client'
 import { agents, chunks, documents, knowledgeBases } from '../db/schema'
 import { env } from '../env'
+import { approvedPublication, businessKnowledge } from '../lib/knowledge-access'
 
 export type RetrievedChunk = {
   id: string
@@ -15,37 +16,26 @@ export type RetrievedChunk = {
 
 /**
  * An agent can read its default KB and organization-wide shared knowledge.
- * A private customer turn can additionally read that customer's KBs owned by
- * this agent. Omitting customer scope or using group delivery excludes them.
+ * A private customer turn can additionally read that customer's KBs across
+ * agents in its organization. Group delivery and anonymous searches exclude them.
  */
 export type KnowledgeScope = { endUserId?: string; visibility?: 'private' | 'group' }
 
 function scopePredicate(agentId: string, scope: KnowledgeScope) {
   return or(
-    and(isNull(knowledgeBases.endUserId), or(eq(knowledgeBases.isDefault, false), eq(knowledgeBases.agentId, agentId))),
+    businessKnowledge(agentId),
     scope.endUserId && scope.visibility !== 'group'
-      ? and(eq(knowledgeBases.agentId, agentId), eq(knowledgeBases.endUserId, scope.endUserId))
+      ? eq(knowledgeBases.endUserId, scope.endUserId)
       : undefined,
   )
 }
 
 export async function resolveAgentKbIds(agentId: string, scope: KnowledgeScope = {}): Promise<string[]> {
-  const [agent] = await db
-    .select({ orgId: agents.orgId })
-    .from(agents)
-    .where(eq(agents.id, agentId))
-    .limit(1)
-  if (!agent) return []
-
   const rows = await db
     .select({ kbId: knowledgeBases.id })
     .from(knowledgeBases)
-    .where(
-      and(
-        eq(knowledgeBases.orgId, agent.orgId),
-        scopePredicate(agentId, scope),
-      ),
-    )
+    .innerJoin(agents, and(eq(agents.id, agentId), eq(knowledgeBases.orgId, agents.orgId)))
+    .where(scopePredicate(agentId, scope))
   return rows.map((r) => r.kbId)
 }
 
@@ -59,9 +49,6 @@ export async function searchChunks(
   k = 6,
   scope: KnowledgeScope = {},
 ): Promise<RetrievedChunk[]> {
-  const kbIds = await resolveAgentKbIds(agentId, scope)
-  if (kbIds.length === 0) return []
-
   // CRITICAL: order by the raw cosine DISTANCE ascending (`embedding <=> query`).
   // Only this exact shape lets the planner use the HNSW index. Ordering by
   // `1 - distance DESC` (arithmetic-wrapped, reversed) forces a full scan + sort —
@@ -74,7 +61,9 @@ export async function searchChunks(
     // Raise the ANN candidate list so the per-KB filter doesn't starve recall
     // (the classic filtered-HNSW cliff). SET LOCAL is scoped to this transaction.
     await tx.execute(sql.raw(`SET LOCAL hnsw.ef_search = ${env.RETRIEVAL_HNSW_EF_SEARCH}`))
-    return tx
+    // Resolve ownership in the same statement as the content. This also
+    // avoids expanding every visible KB into a separate SQL parameter.
+    const scoped = () => tx
       .select({
         id: chunks.id,
         content: chunks.content,
@@ -85,14 +74,21 @@ export async function searchChunks(
         similarity,
       })
       .from(chunks)
-      .innerJoin(documents, eq(documents.id, chunks.documentId))
+      .innerJoin(documents, and(eq(documents.id, chunks.documentId), eq(documents.knowledgeBaseId, chunks.knowledgeBaseId)))
       .innerJoin(knowledgeBases, eq(knowledgeBases.id, chunks.knowledgeBaseId))
       .innerJoin(agents, and(eq(agents.id, agentId), eq(knowledgeBases.orgId, agents.orgId)))
-      // Recheck the current owner on the final query, not only the KB-ID lookup:
-      // customer identity merges may reassign a KB while retrieval is preparing.
-      .where(and(inArray(chunks.knowledgeBaseId, kbIds), eq(documents.status, 'ready'), scopePredicate(agentId, scope)))
-      .orderBy(distance)
-      .limit(k)
+      .where(and(
+        scopePredicate(agentId, scope),
+        eq(documents.status, 'ready'),
+        or(ne(documents.source, 'learned'), approvedPublication()),
+      ))
+    const approximate = await scoped().orderBy(distance).limit(k)
+    if (approximate.length === k) return approximate
+
+    // The global HNSW candidate window can consist entirely of other tenants'
+    // documents. On a short result, order exactly within the same access scope.
+    // Adding zero prevents Postgres from choosing the same ANN scan again.
+    return scoped().orderBy(sql`(${distance}) + 0`, chunks.id).limit(k)
   })
 
   // Post-filter: drop weakly-relevant chunks below RETRIEVAL_MIN_SIMILARITY
@@ -103,7 +99,7 @@ export async function searchChunks(
   const out: RetrievedChunk[] = []
   let budget = env.RETRIEVAL_CHAR_BUDGET
   for (const r of rows) {
-    if (r.similarity < env.RETRIEVAL_MIN_SIMILARITY) continue
+    if (!Number.isFinite(r.similarity) || r.similarity < env.RETRIEVAL_MIN_SIMILARITY) continue
     if (budget <= 0) break
     const content = r.content.length > budget ? r.content.slice(0, budget) : r.content
     out.push({ ...r, content })

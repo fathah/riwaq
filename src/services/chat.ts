@@ -5,7 +5,7 @@ import { agents, conversations, messages, endUsers } from '../db/schema'
 import { embedOne } from '../lib/embeddings'
 import { complete, streamText, estimateTokens, type ChatMessage, type FinishReason, type LlmConfig, type StreamDone, type LLMStream, type ToolCall } from '../lib/llm'
 import { searchChunks } from './retrieve'
-import { recallMemories, getMemoryRevision } from './memory'
+import { recallMemories, getCustomerRevision } from './memory'
 import { resolveLlmConfig } from './llm-config'
 import { buildSystemPrompt } from '../prompts/system'
 import type { LearnPayload } from './learn'
@@ -149,11 +149,11 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
   // identity before reaching this pipeline.
   await ensureEndUser(agent.orgId, endUserId)
   const [user] = personal
-    ? await db.select({ timezone: endUsers.timezone }).from(endUsers).where(and(eq(endUsers.orgId, agent.orgId), eq(endUsers.id, endUserId))).limit(1)
+    ? await db.select({ timezone: endUsers.timezone, displayName: endUsers.displayName }).from(endUsers).where(and(eq(endUsers.orgId, agent.orgId), eq(endUsers.id, endUserId))).limit(1)
     : []
   const timezone = personal ? input.timezone || user?.timezone || 'UTC' : 'UTC'
   const timezoneKnown = personal && !!(input.timezone || user?.timezone)
-  const memoryRevision = personal ? await getMemoryRevision(agent.id, endUserId) : undefined
+  const memoryRevision = personal ? await getCustomerRevision(agent.orgId, endUserId) : undefined
 
   // 1. Resolve or create the conversation. It must belong to this agent AND to
   // the same end user. A caller-supplied conversationId is NOT proof of identity,
@@ -198,13 +198,15 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
     queryKey && env.AGENT_TOOLS_ENABLED && !sourceId ? learnedCalls({agentId: agent.id, endUserId}, queryKey) : [],
   ])
   const needsKnowledge = routing.route === 'knowledge' || correction?.source === 'knowledge'
+    || ('needsKnowledge' in routing && routing.needsKnowledge === true)
+  const social = routing.route === 'conversation' && routing.source === 'fast'
   const needsMemory = personal && (needsKnowledge || routing.route === 'memory')
   const queryEmbedding = needsKnowledge || needsMemory ? await embedOne(correction?.source === 'knowledge' ? message : routing.query, 'query') : undefined
 
   // 3 + 4. Retrieve knowledge + recall memory (+ history if not overridden).
   const [retrieved, memoryFacts] = await Promise.all([
     needsKnowledge ? searchChunks(agent.id, queryEmbedding!, TOP_K, { endUserId, visibility }) : Promise.resolve([]),
-    needsMemory ? recallMemories(agent.id, endUserId, queryEmbedding!) : Promise.resolve([] as string[]),
+    personal && !social ? recallMemories(agent.id, endUserId, queryEmbedding) : Promise.resolve([] as string[]),
   ])
   // Bound history characters so neither long DB turns nor an arbitrarily large
   // client-supplied OpenAI history can blow the model's context window.
@@ -213,7 +215,7 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
   // 5. Compose the prompt.
   const system = buildSystemPrompt({
     agentSystemPrompt: agent.systemPrompt,
-    memories: memoryFacts,
+    memories: user?.displayName && !social ? [`Customer display name: ${user.displayName}`, ...memoryFacts] : memoryFacts,
     correction: correction && (correction.source === 'customer' ||
       retrieved.some(r => r.id === correction.chunkId && r.content.includes(correction.text))) ? correction : null,
     context: retrieved.map((r) => ({ content: r.content, documentName: r.documentName, kbName: r.kbName })),
@@ -256,7 +258,6 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
     const completed = details?.completed ?? true
     const actions = details?.actions ?? []
     const searchedKnowledge = actions.some(a => a.name === 'search_knowledge' && a.status === 'ok')
-    const social = routing.route === 'conversation' && routing.source === 'fast'
     const payload: LearnPayload = {
       agentId: agent.id, orgId: agent.orgId, endUserId,
       userMessageId: userMsg.id, userMessage: message, assistantMessage: answer,
@@ -265,7 +266,8 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
       provider: agent.provider, model: agent.model, timezone, memoryRevision,
       skipReminderExtraction: !privateInteractive || !timezoneKnown || social || routing.route === 'clarify'
         || actions.some(a => a.name.includes('reminder') || a.name.includes('schedule')),
-      skipMemoryExtraction: !privateInteractive || social || ['action', 'clarify'].includes(routing.route)
+      skipMemoryExtraction: !privateInteractive || social
+        || (['action', 'clarify'].includes(routing.route) && !('customerFact' in routing && routing.customerFact))
         || actions.some(a => ['remember_fact', 'forget_memory'].includes(a.name)),
       skipTopicClassification: !needsKnowledge && !searchedKnowledge,
     }
@@ -292,12 +294,35 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
     learnedCalls: routing.route === 'clarify' ? [] : routine,
     ...(env.AGENT_TOOLS_ENABLED ? { toolContext: { orgId: agent.orgId, agentId: agent.id, endUserId, conversationId,timezone, memoryRevision, visibility, execution: input.execution,userMessage:message,
       sourceTurnId: userMsg.id,
+      requireMemoryId: 'memoryRequest' in routing && routing.memoryRequest === 'correct',
       requestKey: identity?.requestKey ?? (personal ? userMsg.id : `group:${userMsg.id}`),
       requestFingerprint: identity?.requestFingerprint } } : {}),
   }
 }
 
 type RunOpts = { maxTokens?: number; temperature?: number; signal?: AbortSignal }
+
+// A read is not evidence that a requested edit happened. In particular, some
+// models stop immediately after list_memories and announce a successful write.
+function pendingMemoryEdit(request: RoutePlan['memoryRequest'], actions: Action[]) {
+  if (!request) return
+  const tool = request === 'forget' ? 'forget_memory' : 'remember_fact'
+  if (actions.some(a => a.name === tool && a.status === 'ok')) return
+  const listed = actions.some(a => a.name === 'list_memories' && a.status === 'ok')
+  const instruction = request === 'remember'
+    ? 'For an explicit new fact, call remember_fact before responding. For a correction, list memories and use the matching memoryId.'
+    : listed
+      ? `Listing is read-only. If exactly one memory matches, call ${tool} now with that memoryId. If ambiguous, ask for clarification.`
+      : `First call list_memories with no arguments to inspect recent facts. Then call ${tool} with the matching memoryId only if the match is clear.`
+  const fallback = request === 'forget'
+    ? 'I could not confirm the deletion. Which exact saved fact should I forget?'
+    : request === 'correct'
+      ? 'I could not confirm the correction. Which saved fact should I replace, and with what?'
+      : actions.some(a => a.name === 'remember_fact')
+        ? 'I could not save that fact.'
+        : 'I’ll check this in the background. I could not confirm that it was saved yet.'
+  return { instruction, fallback }
+}
 
 export async function runPrepared(prepared: PreparedTurn, opts: RunOpts = {}): Promise<ChatResult> {
   let result: ChatResult | undefined
@@ -377,16 +402,20 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
       checkAbort()
       // Once the budget is used, request a final answer with no more tools.
       const tools = toolContext && round < env.AGENT_MAX_TOOL_ROUNDS && toolCount < 12 ? availableTools : undefined
-      const callOpts = { config: llm, system, messages: history, tools, maxTokens: opts.maxTokens, temperature: opts.temperature, signal: opts.signal }
+      const pending = toolContext?.visibility === 'private'
+        ? pendingMemoryEdit(prepared.routing?.memoryRequest, actions) : undefined
+      const roundSystem = pending && tools ? system + '\n' + pending.instruction : system
+      const callOpts = { config: llm, system: roundSystem, messages: history, tools, maxTokens: opts.maxTokens, temperature: opts.temperature, signal: opts.signal }
       let response: StreamDone & { text?: string }
       currentText = ''
       started = true
-      roundInputEstimate = estimateTokens(system + JSON.stringify(history) + JSON.stringify(tools ?? []))
+      roundInputEstimate = estimateTokens(roundSystem + JSON.stringify(history) + JSON.stringify(tools ?? []))
       if (streaming) {
         active = streamText(callOpts)
         try {
           for await (const token of active.tokens) {
             currentText += token
+            if (pending) continue
             answer += token
             yield { type: 'token', text: token }
           }
@@ -397,7 +426,7 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
       } else {
         const result = await complete(callOpts)
         currentText = result.text
-        answer += currentText
+        if (!pending) answer += currentText
         response = { ...result, completed: true }
       }
       inputTokens += response.inputTokens
@@ -411,6 +440,10 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
       const calls = response.toolCalls ?? []
       if (!calls.length) {
         completed = finishReason === 'stop' && response.completed !== false
+        if (pending && completed) {
+          answer += pending.fallback
+          if (streaming) yield { type: 'token', text: pending.fallback }
+        }
         break
       }
       if (!toolContext || !tools || calls.length + toolCount > 12) {
@@ -432,7 +465,7 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
         history.push({ role: 'tool', content, toolCallId: row.call_id })
         toolCount++
       }
-      if (currentText) {
+      if (currentText && !pending) {
         answer += '\n\n'
         if (streaming) yield { type: 'token', text: '\n\n' }
       }

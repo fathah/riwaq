@@ -15,6 +15,7 @@ import { isUuid } from '../lib/uuid'
 const inFlightByOrg = new Map<string, number>()
 
 function customerRoute(method: string, path: string): boolean {
+  if (method === 'GET' && /^\/knowledge-bases\/[^/]+$/.test(path)) return false
   if (method === 'GET' && /^\/agents\/[^/]+\/learned-skills$/.test(path)) return true
   if (method === 'DELETE' && /^\/agents\/[^/]+\/learned-skills\/[^/]+$/.test(path)) return true
   if (method === 'POST' && (/^\/agents\/[^/]+\/chat$/.test(path) || path === '/v1/chat/completions' || /^\/messages\/[^/]+\/feedback$/.test(path))) return true

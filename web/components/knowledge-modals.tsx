@@ -4,6 +4,7 @@ import { useFormStatus } from 'react-dom'
 import { deleteKnowledgeDocumentAction, uploadKnowledgeAction } from '../app/actions'
 import type { KnowledgeDocument } from '../lib/riwaq'
 import { Modal } from './modal'
+import { WorkspaceField } from './workspace'
 
 function UploadButton() {
   const { pending } = useFormStatus()
@@ -14,6 +15,7 @@ export function AddKnowledgeModal({ knowledgeBaseId }: { knowledgeBaseId: string
   return (
     <Modal trigger="Add knowledge" title="Add knowledge" description="Upload a document or paste text for Riwaq to index and retrieve.">
       <form action={uploadKnowledgeAction} className="modal-form">
+        <WorkspaceField />
         <input name="knowledgeBaseId" type="hidden" value={knowledgeBaseId} />
         <label><span>Document name</span><input maxLength={300} name="name" placeholder="Support handbook" /></label>
         <label className="file-field"><span>Upload file</span><input accept=".pdf,.txt,.md,application/pdf,text/plain,text/markdown" name="file" type="file" /><small>PDF, TXT, or Markdown. Maximum 15 MB.</small></label>
@@ -29,6 +31,7 @@ export function DeleteKnowledgeDocumentModal({ document }: { document: Knowledge
   return (
     <Modal tone="secondary" trigger="Delete" title="Delete knowledge" description="This permanently removes the document and all of its indexed chunks.">
       <form action={deleteKnowledgeDocumentAction} className="modal-form">
+        <WorkspaceField />
         <input name="knowledgeBaseId" type="hidden" value={document.knowledgeBaseId} />
         <input name="documentId" type="hidden" value={document.id} />
         <div className="delete-summary"><strong>{document.name}</strong><span>This cannot be undone.</span></div>

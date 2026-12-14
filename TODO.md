@@ -4,13 +4,15 @@ This is the active, evidence-based backlog. An item is complete only when the co
 automated tests, production configuration, and operator documentation agree.
 
 See [production readiness](docs/production-readiness.md) for dated validation.
-The 14 December local run passed all 425 tests, both TypeScript checks and the
+The 14 December API 1.8 local run passed all 445 tests, both TypeScript checks and the
 dashboard production build. Target deployment acceptance and CI against the
 eventual release commit remain separate gates.
 
 ## Required product scope and release blockers
 
 - [x] Intent/capability routing that can avoid unnecessary retrieval
+- [x] Organization-owned users, shared customer facts and files across private agents, separate agent procedures
+- [x] Host and single-business dashboard modes, searchable directories, protected workspace switching
 - [x] Customer-private documents with customer scope enforced at ingestion and retrieval
 - [x] Configurable external API tools with scoped encrypted credentials and write idempotency
 - [x] General cron expressions and scheduled workflows beyond calendar reminders

@@ -9,7 +9,7 @@ import type { Organization } from '../lib/riwaq'
 import { Icon, type IconName } from './icons'
 import { ToastFeedback } from './toast-feedback'
 import { OrganizationSwitcher } from './organization-switcher'
-import type { ManagedOrganization } from '../lib/riwaq'
+import { WorkspaceProvider } from './workspace'
 
 const navigation: { href: string; label: string; icon: IconName }[] = [
   { href: '/overview', label: 'Overview', icon: 'grid' },
@@ -22,22 +22,23 @@ const navigation: { href: string; label: string; icon: IconName }[] = [
 ]
 
 type DashboardShellProps = {
-  organization: Organization
+  organization: Organization | null
   ready: boolean
   apiUrl: string
-  organizations: ManagedOrganization[]
+  organizations: Pick<Organization, 'id' | 'name'>[] | null
   children: ReactNode
 }
 
 export function DashboardShell({ organization, organizations, ready, apiUrl, children }: DashboardShellProps) {
   const pathname = usePathname()
+  const visible = navigation.filter(item => item.href === '/organizations' ? !!organizations : !!organization)
 
   return (
     <main className="dashboard-shell">
       <aside className="sidebar">
         <Link className="brand-lockup brand-link" href="/overview"><img alt="" aria-hidden="true" className="brand-mark brand-logo" height="38" src="/riwaq-icon.svg" width="38" /><div><strong>Riwaq</strong><span>Console</span></div></Link>
         <nav aria-label="Primary navigation">
-          {navigation.map((item) => <Link className={pathname === item.href || pathname.startsWith(`${item.href}/`) ? 'nav-active' : ''} href={item.href} key={item.href}><Icon name={item.icon} />{item.label}</Link>)}
+          {visible.map((item) => <Link className={pathname === item.href || pathname.startsWith(`${item.href}/`) ? 'nav-active' : ''} href={item.href} key={item.href}><Icon name={item.icon} />{item.label}</Link>)}
         </nav>
         <div className="sidebar-foot">
           <div className="api-state"><span className={ready ? 'status-dot' : 'status-dot status-dot-error'} /><div><strong>API {ready ? 'operational' : 'not ready'}</strong><small>{apiUrl}</small></div></div>
@@ -47,9 +48,9 @@ export function DashboardShell({ organization, organizations, ready, apiUrl, chi
 
       <section className="dashboard-main">
         <header className="topbar">
-          <OrganizationSwitcher activeId={organization.id} organizations={organizations} />
+          {organizations?.length ? <OrganizationSwitcher activeId={organization?.id ?? ''} organizations={organizations} /> : <strong>{organization?.name ?? 'Host console'}</strong>}
         </header>
-        {children}
+        <WorkspaceProvider id={organization?.id ?? ''}>{children}</WorkspaceProvider>
       </section>
 
       <Suspense><ToastFeedback /></Suspense>

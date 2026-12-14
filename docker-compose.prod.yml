@@ -132,7 +132,8 @@ services:
       RIWAQ_API_URL: http://api:3000
       RIWAQ_PUBLIC_API_URL: ${RIWAQ_PUBLIC_API_URL:-http://localhost:3000}
       RIWAQ_API_KEY: ${RIWAQ_API_KEY:-}
-      RIWAQ_ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN}
+      # Set RIWAQ_ADMIN_TOKEN explicitly empty for a single-business dashboard.
+      RIWAQ_ADMIN_TOKEN: ${RIWAQ_ADMIN_TOKEN-${ADMIN_TOKEN:?set ADMIN_TOKEN}}
       RIWAQ_DASHBOARD_TOKEN: ${RIWAQ_DASHBOARD_TOKEN:-}
     ports:
       - "${WEB_PORT:-3001}:3001"

@@ -1,7 +1,8 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { AgentChannelModal } from '../../../../components/agent-channel-modal'
-import { AgentWorkspaceNavigation } from '../../../../components/agent-workspace-navigation'
+import { directoryPage, pageSize } from '../../../../components/directory'
+import { AgentWorkspaceNavigation, WorkspacePagination } from '../../../../components/agent-workspace-navigation'
 import { EditAgentInstructionsModal } from '../../../../components/action-modals'
 import { AddAgentMemoryModal, DeleteAgentMemoryModal, EditAgentMemoryModal, ForgetAgentUserModal } from '../../../../components/agent-memory-modals'
 import { getAgent, getAgentCapabilities, getAgentChannels, getAgentMemories, getUsers, RiwaqApiError } from '../../../../lib/riwaq'
@@ -13,7 +14,7 @@ const capabilityCopy: Record<string, { name: string; description: string }> = {
   list_reminders: { name: 'View reminders', description: 'Show a user their scheduled reminders and delivery status.' },
   create_reminder: { name: 'Schedule reminders', description: 'Set a reminder at the requested date, time, and timezone, with optional repeats.' },
   cancel_reminder: { name: 'Cancel reminders', description: 'Cancel a user’s reminder when they ask.' },
-  list_memories: { name: 'Review memory', description: 'Show users the personal facts this agent remembers about them.' },
+  list_memories: { name: 'Review memory', description: 'Show users their own personal facts across this organization.' },
   remember_fact: { name: 'Remember and correct facts', description: 'Save facts a user shares or replace an outdated memory with their correction.' },
   forget_memory: { name: 'Forget a memory', description: 'Remove a personal fact when its owner asks the agent to forget it.' },
 }
@@ -28,8 +29,15 @@ function memoryDate(value: string): string {
   return new Date(value).toISOString().replace('T', ' ').slice(0, 16) + ' UTC'
 }
 
-export default async function AgentPage({ params }: { params: Promise<{ agentId: string }> }) {
+export default async function AgentPage({ params, searchParams }: {
+  params: Promise<{ agentId: string }>
+  searchParams: Promise<{ page?: string; scope?: string }>
+}) {
+  const query = await searchParams
+  const { page, offset } = directoryPage(query)
+  const scope = query.scope === 'all' ? 'all' : 'agent'
   const { agentId } = await params
+  const path = `/agents/${encodeURIComponent(agentId)}`
   let agent: AgentDetail
   let capabilities: AgentCapabilities
   let channels: AgentChannel[]
@@ -42,7 +50,7 @@ export default async function AgentPage({ params }: { params: Promise<{ agentId:
     agent = await getAgent(agentId)
     capabilities = await getAgentCapabilities(agentId)
     channels = await getAgentChannels(agentId)
-    memories = await getAgentMemories(agentId)
+    memories = await getAgentMemories(agentId, offset, pageSize + 1, scope)
     users = await getUsers()
   } catch (error) {
     if (error instanceof RiwaqApiError && error.status === 404) notFound()
@@ -50,7 +58,7 @@ export default async function AgentPage({ params }: { params: Promise<{ agentId:
   }
 
   const telegram = channels.find((channel) => channel.provider === 'telegram')
-  const memoryGroups = Array.from(memories.reduce((groups, memory) => {
+  const memoryGroups = Array.from(memories.slice(0, pageSize).reduce((groups, memory) => {
     const key = memory.endUserId ?? ''
     const group = groups.get(key) ?? []
     group.push(memory)
@@ -113,17 +121,22 @@ export default async function AgentPage({ params }: { params: Promise<{ agentId:
         )}
       </section>
 
-      <section className="agent-memory-section">
+      <section className="agent-memory-section" id="memory">
         <header className="section-action-header">
-          <div><span className="eyebrow">Durable personalization</span><h3>Memory</h3><p>Facts recalled by semantic relevance. User-specific memories stay isolated from every other identity.</p></div>
+          <div><span className="eyebrow">Durable personalization</span><h3>Memory</h3><p>Agent-wide facts apply to this agent. Customer facts follow each person across agents in this organization and stay out of group chats.</p></div>
           <AddAgentMemoryModal agentId={agent.id} users={users} />
         </header>
+        <nav className="workspace-filters" aria-label="Memory scope">
+          <Link href={`${path}#memory`} aria-current={scope === 'agent' ? 'page' : undefined}>Agent-wide facts</Link>
+          <Link href={`${path}?scope=all#memory`} aria-current={scope === 'all' ? 'page' : undefined}>Include customer facts</Link>
+          <Link href="/users">Find a customer →</Link>
+        </nav>
         {memories.length === 0 ? (
-          <div className="list-card"><div className="empty-state"><span>◇</span><h3>No memories yet</h3><p>Durable facts are extracted after conversations, or you can add one manually.</p></div></div>
+          <div className="list-card"><div className="empty-state"><span>◇</span><h3>{page > 1 ? 'No more facts' : scope === 'agent' ? 'No agent-wide facts yet' : 'No memories yet'}</h3><p>Use Add memory to save a fact and choose who can use it.</p></div></div>
         ) : memoryGroups.map(([endUserId, group]) => (
           <article className="memory-scope" key={endUserId || 'agent-wide'}>
             <header>
-              <div><strong>{memoryScope(endUserId || null)}</strong><span>{group.length} {group.length === 1 ? 'fact' : 'facts'}</span></div>
+              <div><strong>{endUserId ? <Link href={`/users/${encodeURIComponent(endUserId)}`}>{memoryScope(endUserId)}</Link> : 'Agent-wide'}</strong><span>{group.length} {group.length === 1 ? 'fact' : 'facts'} on this page</span></div>
               {endUserId ? <ForgetAgentUserModal agentId={agent.id} endUserId={endUserId} /> : null}
             </header>
             <div className="list-card">
@@ -137,7 +150,7 @@ export default async function AgentPage({ params }: { params: Promise<{ agentId:
             </div>
           </article>
         ))}
-        {memories.length === 200 ? <p className="memory-limit-note">Showing the 200 most recently updated memories.</p> : null}
+        <WorkspacePagination path={path} page={page} filters={{ scope }} hasMore={memories.length > pageSize} />
       </section>
 
       <section className="agent-knowledge-section">

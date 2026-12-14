@@ -3,7 +3,10 @@
 import Link from 'next/link'
 import { FormEvent, KeyboardEvent, useEffect, useRef, useState } from 'react'
 import toast from 'react-hot-toast'
-import type { Agent, ChatCitation, ChatResult, PlaygroundFeedback } from '../lib/riwaq'
+import { DirectoryPicker } from './directory-picker'
+import { useWorkspaceId } from './workspace'
+import type { Choice } from '../app/directory-actions'
+import type { ChatCitation, ChatResult, PlaygroundFeedback } from '../lib/riwaq'
 
 type ChatMessage = {
   id: string
@@ -32,6 +35,7 @@ function messageId(): string {
 // Keep editing state with the answer. Typing a correction on an earlier turn
 // should never trigger the chat's scroll-to-newest-message effect.
 function MessageFeedback({ agentId, storedMessageId }: { agentId: string; storedMessageId: string }) {
+  const workspaceId = useWorkspaceId()
   const [rating, setRating] = useState<'up' | 'down'>()
   const [correction, setCorrection] = useState<PlaygroundFeedback['correction']>()
   const [editing, setEditing] = useState(false)
@@ -51,7 +55,7 @@ function MessageFeedback({ agentId, storedMessageId }: { agentId: string; stored
     try {
       const response = await fetch('/api/playground/feedback', {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ messageId: storedMessageId, rating: next, correction: text }),
+        body: JSON.stringify({ workspaceId, messageId: storedMessageId, rating: next, correction: text }),
       })
       const result = await response.json().catch(() => null) as (PlaygroundFeedback & { error?: string }) | null
       if (!response.ok || !result?.ok) throw new Error(result?.error || 'Feedback could not be saved.')
@@ -110,22 +114,23 @@ function MessageFeedback({ agentId, storedMessageId }: { agentId: string; stored
   )
 }
 
-export function Playground({ agents }: { agents: Agent[] }) {
-  const [agentId, setAgentId] = useState(agents[0]?.id ?? '')
+export function Playground({ agents }: { agents: Choice[] }) {
+  const workspaceId = useWorkspaceId()
+  const [activeAgent, setActiveAgent] = useState(agents[0])
+  const agentId = activeAgent?.id
   const [conversationId, setConversationId] = useState<string>()
   const [messages, setMessages] = useState<ChatMessage[]>([])
   const [input, setInput] = useState('')
   const [pending, setPending] = useState(false)
   const scrollRef = useRef<HTMLDivElement>(null)
 
-  const activeAgent = agents.find((agent) => agent.id === agentId)
 
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' })
   }, [messages, pending])
 
-  function reset(nextAgentId = agentId) {
-    setAgentId(nextAgentId)
+  function reset(next = activeAgent) {
+    setActiveAgent(next)
     setConversationId(undefined)
     setMessages([])
     setInput('')
@@ -143,7 +148,7 @@ export function Playground({ agents }: { agents: Agent[] }) {
       const response = await fetch('/api/playground/chat', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ agentId, message: cleanMessage, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...(conversationId ? { conversationId } : {}) }),
+        body: JSON.stringify({ workspaceId, agentId, message: cleanMessage, timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, ...(conversationId ? { conversationId } : {}) }),
       })
       const result = await response.json().catch(() => null) as (ChatResult & { error?: string }) | null
       if (!response.ok || !result) throw new Error(result?.error || 'Chat request failed')
@@ -196,12 +201,7 @@ export function Playground({ agents }: { agents: Agent[] }) {
   return (
     <section className="playground-panel">
       <header className="playground-toolbar">
-        <label>
-          <span>Chat with</span>
-          <select aria-label="Agent" disabled={pending} onChange={(event) => reset(event.target.value)} value={agentId}>
-            {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
-          </select>
-        </label>
+        <DirectoryPicker kind="agents" label="Chat with" disabled={pending} initial={agents} onChange={reset} />
         <div className="playground-agent-meta">
           <span className="status-dot" />
           <span>{activeAgent?.model || 'Organization model'}</span>
@@ -212,8 +212,8 @@ export function Playground({ agents }: { agents: Agent[] }) {
       <div aria-live="polite" className="chat-scroll" ref={scrollRef}>
         {messages.length === 0 ? (
           <div className="chat-welcome">
-            <span className="playground-orb">{activeAgent?.name.slice(0, 1).toUpperCase()}</span>
-            <h3>Start a conversation with {activeAgent?.name}</h3>
+            <span className="playground-orb">{activeAgent?.label.slice(0, 1).toUpperCase()}</span>
+            <h3>Start a conversation with {activeAgent?.label}</h3>
             <p>Messages use this agent’s prompt, model, memory, and connected knowledge.</p>
             <p className="playground-learning-note">Ask it to find knowledge, remember a preference, or manage reminders. Helpful answers enter a review queue.</p>
             <div className="starter-grid">
@@ -222,7 +222,7 @@ export function Playground({ agents }: { agents: Agent[] }) {
           </div>
         ) : messages.map((message) => (
           <article className={`message-row message-${message.role}`} key={message.id}>
-            <div className="message-avatar">{message.role === 'assistant' ? activeAgent?.name.slice(0, 1).toUpperCase() : 'You'}</div>
+            <div className="message-avatar">{message.role === 'assistant' ? activeAgent?.label.slice(0, 1).toUpperCase() : 'You'}</div>
             <div className="message-content">
               <div className={`message-bubble${message.error ? ' message-bubble-error' : ''}`}>{message.content}</div>
               {!!message.citations?.length && (
@@ -249,14 +249,14 @@ export function Playground({ agents }: { agents: Agent[] }) {
         ))}
         {pending && (
           <article className="message-row message-assistant">
-            <div className="message-avatar">{activeAgent?.name.slice(0, 1).toUpperCase()}</div>
+            <div className="message-avatar">{activeAgent?.label.slice(0, 1).toUpperCase()}</div>
             <div className="typing-indicator" aria-label="Agent is responding"><span /><span /><span /></div>
           </article>
         )}
       </div>
 
       <form className="chat-composer" onSubmit={submit}>
-        <textarea aria-label="Message" disabled={pending} maxLength={20_000} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder={`Message ${activeAgent?.name}…`} rows={2} value={input} />
+        <textarea aria-label="Message" disabled={pending} maxLength={20_000} onChange={(event) => setInput(event.target.value)} onKeyDown={handleKeyDown} placeholder={`Message ${activeAgent?.label}…`} rows={2} value={input} />
         <button aria-label="Send message" className="send-button" disabled={pending || !input.trim()} type="submit">Send <span>↗</span></button>
         <small>Enter to send · Shift + Enter for a new line</small>
       </form>

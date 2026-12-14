@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { and, desc, eq, sql } from 'drizzle-orm'
+import { and, desc, eq, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/client'
 import { memories } from '../db/schema'
@@ -26,6 +26,7 @@ export type ToolContext = {
   visibility?: 'private' | 'group'
   execution?: 'interactive' | 'scheduled'
   userMessage?: string
+  requireMemoryId?: boolean
   requestFingerprint?: string
   conversationId?: string
 }
@@ -46,8 +47,8 @@ export const BASIC_TOOLS: ToolDefinition[] = [
     recurrence: { type: ['string', 'null'], enum: ['daily', 'weekly', 'monthly', 'yearly', null] },
   }, ['title', 'message', 'dueAt', 'timezone']) },
   { name: 'cancel_reminder', description: 'Cancel a specific reminder belonging to the current user, only when requested. Ask which one if ambiguous.', parameters: object({ reminderId: str('Reminder UUID returned by list_reminders') }, ['reminderId']) },
-  { name: 'list_memories', description: 'Read this user’s own remembered facts. Search with a short keyword to find an older fact for correction or deletion. Use nextOffset to page through more matches.', parameters: object({
-    query: str('Optional case-insensitive text to find in the fact'),
+  { name: 'list_memories', description: 'Read this user’s own remembered facts. Start with no arguments for recent facts. Search with a short keyword to find older facts. Use nextOffset to page through more matches.', parameters: object({
+    query: str('Optional keyword or phrase. Verify the meaning of each match before editing it.'),
     offset: { type: 'integer', minimum: 0, description: 'The previous page’s nextOffset' },
   }) },
   { name: 'remember_fact', description: 'Remember a fact explicitly stated by this user. For a correction, first list memories and supply the old memoryId to replace it. Never store a guess from the assistant.', parameters: object({ fact: str('A short durable fact stated by the user'), memoryId: str('Optional existing memory UUID to correct') }, ['fact']) },
@@ -165,9 +166,14 @@ export async function executeTool(ctx: ToolContext, call: ToolCall): Promise<Too
           offset: z.number().int().min(0).max(2_147_483_647).default(0),
         }).strict().parse(args)
         memoryRevision = await getMemoryRevision(ctx.agentId, ctx.endUserId)
+        // Keep literal substrings in every language and also match inflected
+        // English words, e.g. "delivery preference" vs "prefers deliveries".
+        const matches = query ? or(
+          sql`strpos(lower(${memories.fact}), lower(${query})) > 0`,
+          sql`to_tsvector('english', ${memories.fact}) @@ plainto_tsquery('english', ${query})`,
+        ) : undefined
         const rows = await db.select({ id: memories.id, fact: memories.fact }).from(memories)
-          .where(and(eq(memories.agentId, ctx.agentId), eq(memories.endUserId, ctx.endUserId),
-            query ? sql`strpos(lower(${memories.fact}), lower(${query})) > 0` : undefined))
+          .where(and(eq(memories.orgId, ctx.orgId), eq(memories.endUserId, ctx.endUserId), matches))
           .orderBy(desc(memories.updatedAt), desc(memories.id)).offset(offset).limit(21)
         nextOffset = rows.length > 20 ? offset + 20 : null
         result = rows.slice(0, 20).map(m => ({ ...m, fact: m.fact.slice(0, 500) }))
@@ -176,6 +182,7 @@ export async function executeTool(ctx: ToolContext, call: ToolCall): Promise<Too
       }
       case 'remember_fact': {
         const { fact, memoryId } = z.object({ fact: shortText, memoryId: z.string().uuid().optional() }).strict().parse(args)
+        if (ctx.requireMemoryId && !memoryId) throw new Error('Memory not found. Supply the existing memoryId for a correction.')
         const outcome = await applyUserMemoryOperation({ agentId: ctx.agentId, endUserId: ctx.endUserId,
           operationKey: ctx.operationKey ?? `${ctx.requestKey}:${call.id}`, kind: memoryId ? 'update' : 'remember',
           fact, memoryId, expectedRevision: ctx.memoryRevision })

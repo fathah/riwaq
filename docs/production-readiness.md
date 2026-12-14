@@ -1,5 +1,39 @@
 # Riwaq production readiness
 
+## Local release comparison, 14 December 2026
+
+The [local validation report](local-release-check-2026-12-14.md) compares the
+original release with the working copy after the memory and retrieval fixes.
+The working copy passed 452 tests. The original release passed 175 tests but
+failed both production dependency audits. The local model used fictional
+customer profiles and real indexed documents. The Docker API image predates
+the final fixes.
+
+## Local API 1.8.0 verification, 14 December 2026
+
+The local Node 22.19.0 and 24.11.1 runs each passed **445 tests across 51 files**
+using disposable PostgreSQL and pgvector. The API and dashboard TypeScript checks
+passed on both versions. The Next.js production build passed on Node 22, and
+Compose configuration checks passed for both dashboard modes.
+
+- [Organization tests](../tests/organization-customers.test.ts) cover three
+  businesses with matching customer IDs, separate procedures, shared customer
+  facts and invoices, group exclusions, correction and deletion, and directory
+  traversal with 1,001 agents. Production capacity under concurrent load still
+  needs workload testing.
+- [Channel tests](../tests/messaging.scenarios.test.ts) exercise a phone order
+  across agents and linked Telegram and WhatsApp identities, including relinking
+  while an event is queued. Model and messaging responses were simulated.
+- [Upgrade tests](../tests/learning-upgrade.test.ts) check existing records and
+  pending work through migration `0043`. Review the [upgrade checklist](organization-customers.md#upgrade-an-existing-installation)
+  before starting the API on existing data.
+- The production dashboard ran against a simulated API. The checks included
+  first organization setup, rejecting a stale customer form after switching
+  businesses and using signed Playground requests from a single-business console.
+
+The entries below describe earlier builds. Validate the production environment
+with its approved provider, test accounts and traffic before customer rollout.
+
 ## Local API 1.7.0 verification, 14 December 2026
 
 The working tree passed **425 tests across 50 files** on both Node 22.19.0 and
@@ -35,7 +69,7 @@ long-running production SLOs.
 | Agent with memory | Bounded model/tool loop, durable customer facts, explicit remember/correct/forget operations, revision guards and replay journals. |
 | Knowledge base | Document ingestion, embeddings, scoped retrieval, citations and explicit operator review before learned answers become shared knowledge. |
 | Organization and agent data | Organization shared KBs and each agent's own default KB. Agent-private knowledge is available to that agent's customers; customer-private collections are separate. |
-| Individual customer data | Canonical users and linked platform identities; signed customer tokens; per-agent/customer conversations, memories, reminders, workflows and private document collections. Ingestion, management and final retrieval enforce ownership. |
+| Individual customer data | Canonical users and linked platform identities with signed customer tokens. In 1.8, customer facts and files follow the same person across agents. Conversations, reminders and workflows retain their original agent. |
 | Smart routing | Fast paths and a bounded classifier choose conversation, knowledge, memory, action or clarification. Uncertain classification falls back to grounded retrieval. Embeddings and retrieval run when needed, and tools can search later. |
 | Efficiency controls | Context, tool-round, timeout, response-size and scheduling limits; usage accounting includes router calls. Storage reservations include pending uploads and publications. Real model cost and task-success targets require workload evaluation. |
 | Reminders | Explicit tools/APIs, calendar recurrence, optional passive extraction, timezone handling, frozen extraction plans, stable occurrences, renewable claims, retries and private delivery. |

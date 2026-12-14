@@ -13,7 +13,7 @@ describe('OpenAPI contract', () => {
       paths: Record<string, unknown>
     }
     expect(spec.openapi).toBe('3.1.0')
-    expect(spec.info.version).toBe('1.7.0')
+    expect(spec.info.version).toBe('1.8.0')
 
     // Chat surfaces (native + OpenAI-compatible).
     expect(spec.paths['/agents/{id}/chat']).toBeDefined()
@@ -21,6 +21,21 @@ describe('OpenAPI contract', () => {
     expect(spec.paths['/v1/chat/completions']).toBeDefined()
     expect(spec.paths['/admin/organizations']).toBeDefined()
     expect(spec.paths['/admin/organizations/{id}']).toBeDefined()
+    for (const path of ['/agents', '/users', '/knowledge-bases']) {
+      expect(spec.paths[path]).toMatchObject({
+        get: { parameters: expect.arrayContaining([expect.objectContaining({ name: 'search', in: 'query' })]) },
+      })
+    }
+    for (const [path, verbs] of Object.entries({
+      '/users/{userId}/memories': ['get', 'post', 'delete'],
+      '/users/{userId}/memories/{memoryId}': ['patch', 'delete'],
+      '/users/{userId}/knowledge-bases': ['get', 'post'],
+      '/knowledge-bases/{kbId}': ['get'],
+    })) {
+      for (const verb of verbs) {
+        expect(spec.paths[path]).toMatchObject({ [verb]: { security: [{ orgApiKey: [] }] } })
+      }
+    }
 
     // Self-learning, reminders, and messaging channels must be documented.
     for (const path of [

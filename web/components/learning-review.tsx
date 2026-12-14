@@ -1,5 +1,6 @@
 'use client'
 
+import { useWorkspaceId } from './workspace'
 import { useRouter } from 'next/navigation'
 import { useState, useTransition, type FormEvent } from 'react'
 import toast from 'react-hot-toast'
@@ -15,6 +16,7 @@ export function WorkspaceRefresh() {
 }
 
 export function LearningReviewCard({ agentId, candidate }: { agentId: string; candidate: LearnedAnswer }) {
+  const workspaceId = useWorkspaceId()
   const router = useRouter()
   const [question, setQuestion] = useState(candidate.question)
   const [answer, setAnswer] = useState(candidate.answer)
@@ -28,7 +30,7 @@ export function LearningReviewCard({ agentId, candidate }: { agentId: string; ca
     setPending(action)
     setError('')
     try {
-      const result = await reviewLearnedAnswerAction(agentId, candidate.id, action, action === 'approve' ? { question, answer, confirmShared } : undefined)
+      const result = await reviewLearnedAnswerAction(workspaceId, agentId, candidate.id, action, action === 'approve' ? { question, answer, confirmShared } : undefined)
       if (result.error) setError(result.error)
       else {
         toast.success(result.message || 'Review saved')

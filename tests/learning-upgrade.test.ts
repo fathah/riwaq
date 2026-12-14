@@ -26,6 +26,9 @@ it('upgrades existing publications without reviving or discarding customer recor
       await sql`INSERT INTO conversations(agent_id,end_user_id) VALUES (${agent!.id},'customer') RETURNING id`
     await sql`INSERT INTO messages(conversation_id,role,content) VALUES (${conversation!.id},'assistant','Original')`
     await sql`INSERT INTO memories(agent_id,end_user_id,fact,embedding) VALUES (${agent!.id},'customer','Tea','[1,0,0,0,0,0,0,0]')`
+    const [other] = await sql`INSERT INTO agents(org_id,name) VALUES (${org!.id},'Sales') RETURNING id`
+    await sql`INSERT INTO memory_state(agent_id,end_user_id,revision) VALUES
+      (${other!.id},'customer',5),(${agent!.id},'customer',2)`
     for (const name of ['deleted', 'empty', 'valid', 'in progress']) {
       const status = name === 'in progress' ? 'publishing' : 'approved'
       const [doc] = await sql`INSERT INTO documents(knowledge_base_id,name,status,source) VALUES
@@ -38,7 +41,19 @@ it('upgrades existing publications without reviving or discarding customer recor
         (${org!.id},${agent!.id},${name},'Answer','[1,0,0,0,0,0,0,0]',${status},${doc!.id},'Reviewed','Published answer',now())`
       if (name === 'deleted') await sql`DELETE FROM documents WHERE id=${doc!.id}`
     }
-    await apply(files.filter((name) => name >= '0035'))
+    await apply(files.filter((name) => name >= '0035' && name < '0042'))
+    // A pending extraction at this agent's current revision must survive
+    // the switch to a business-wide counter. A stale job must stay stale.
+    for (const revision of [1, 2]) {
+      const [message] = await sql`INSERT INTO messages(conversation_id, role, content)
+        VALUES (${conversation!.id}, 'assistant', 'Pending') RETURNING id`
+      const payload = { agentId: agent!.id, orgId: org!.id, endUserId: 'customer', memoryRevision: revision }
+      await sql`INSERT INTO learning_jobs(message_id, payload) VALUES (${message!.id}, ${JSON.stringify(payload)}::text::jsonb)`
+    }
+    await apply(files.filter((name) => name >= '0042'))
+    expect(
+      await sql`SELECT payload->'memoryRevision' AS revision FROM learning_jobs ORDER BY revision`,
+    ).toEqual([{ revision: 1 }, { revision: 5 }])
     expect(
       await sql`SELECT question,status,reviewed_at IS NOT NULL AS reviewed FROM learned_answers ORDER BY question`,
     ).toEqual([
@@ -48,12 +63,15 @@ it('upgrades existing publications without reviving or discarding customer recor
       { question: 'valid', status: 'approved', reviewed: true },
     ])
     expect(await sql`SELECT status FROM documents WHERE name='empty'`).toEqual([{ status: 'error' }])
-    expect(await sql`SELECT fact,source_message_id FROM memories`).toEqual([
-      { fact: 'Tea', source_message_id: null },
+    expect(await sql`SELECT org_id,agent_id,end_user_id,fact,source_message_id FROM memories`).toEqual([
+      { org_id: org!.id, agent_id: agent!.id, end_user_id: 'customer', fact: 'Tea', source_message_id: null },
     ])
-    expect(await sql`SELECT content,private_query_key,read_plan FROM messages`).toEqual([
-      { content: 'Original', private_query_key: null, read_plan: null },
+    expect(await sql`SELECT org_id,end_user_id,revision FROM customer_memory_state`).toEqual([
+      { org_id: org!.id, end_user_id: 'customer', revision: 5 },
     ])
+    expect(
+      await sql`SELECT content,private_query_key,read_plan FROM messages WHERE content = 'Original'`,
+    ).toEqual([{ content: 'Original', private_query_key: null, read_plan: null }])
   } finally {
     await fixture.dispose()
   }

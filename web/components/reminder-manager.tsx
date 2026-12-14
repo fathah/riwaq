@@ -1,10 +1,12 @@
 'use client'
 
+import { useWorkspaceId } from './workspace'
 import { useRouter } from 'next/navigation'
 import { useEffect, useRef, useState, type FormEvent } from 'react'
 import toast from 'react-hot-toast'
 import { createReminderAction, getReminderDeliveriesAction, manageReminderAction } from '../app/agent-workspace-actions'
 import type { EndUser, Reminder, ReminderDelivery, ReminderRecurrence } from '../lib/riwaq'
+import { DirectoryPicker } from './directory-picker'
 import { Modal } from './modal'
 
 const statusLabels = { scheduled: 'Scheduled', firing: 'Delivering', completed: 'Completed', error: 'Needs attention', cancelled: 'Cancelled' }
@@ -18,6 +20,7 @@ function zonedDate(value: string, timezone: string) {
 }
 
 export function CreateReminderModal({ agentId, users }: { agentId: string; users: EndUser[] }) {
+  const workspaceId = useWorkspaceId()
   const router = useRouter()
   const formRef = useRef<HTMLFormElement>(null)
   const requestIdentity = useRef<{ payload: string; key: string } | null>(null)
@@ -46,7 +49,7 @@ export function CreateReminderModal({ agentId, users }: { agentId: string; users
     setPending(true)
     setError('')
     try {
-      const result = await createReminderAction(agentId, {
+      const result = await createReminderAction(workspaceId, agentId, {
         ...input,
         idempotencyKey: requestIdentity.current.key,
       })
@@ -74,8 +77,8 @@ export function CreateReminderModal({ agentId, users }: { agentId: string; users
           </div>
           <datalist id="reminder-timezones"><option value="UTC" /><option value="Asia/Kolkata" /><option value="Europe/London" /><option value="America/New_York" /><option value="America/Los_Angeles" /></datalist>
           <label><span>Repeat</span><select defaultValue="" name="recurrence"><option value="">Once</option><option value="daily">Daily</option><option value="weekly">Weekly</option><option value="monthly">Monthly</option><option value="yearly">Yearly</option></select></label>
-          <label><span>Recipient</span><select defaultValue="" name="endUserId"><option value="">Organization webhook</option>{users.map((user) => <option key={user.id} value={user.id}>{user.displayName ? `${user.displayName} · ${user.id}` : user.id}</option>)}</select></label>
-          <small>Delivery requires an organization webhook, or a selected user connected to this agent in a private Telegram chat. Without a destination, the reminder will fail when due.</small>
+          <DirectoryPicker kind="users" label="Recipient" placeholder="Organization webhook" initial={users.map(user => ({ id: user.id, label: user.displayName || user.id }))} />
+          <small>Delivery requires an organization webhook or a customer with a connected private Telegram or WhatsApp chat. Later WhatsApp messages require an approved template.</small>
         </fieldset>
         {error && <p className="inline-error" role="alert">{error}</p>}
         <footer className="modal-actions"><span>Delivery status and retry controls appear in the reminder list.</span><button className="button button-primary" disabled={pending || !timezone} type="submit">{pending ? 'Scheduling…' : 'Schedule reminder'}</button></footer>
@@ -85,6 +88,7 @@ export function CreateReminderModal({ agentId, users }: { agentId: string; users
 }
 
 export function ReminderCard({ agentId, reminder }: { agentId: string; reminder: Reminder }) {
+  const workspaceId = useWorkspaceId()
   const router = useRouter()
   const [pending, setPending] = useState<'cancel' | 'retry' | null>(null)
   const [error, setError] = useState('')
@@ -99,7 +103,7 @@ export function ReminderCard({ agentId, reminder }: { agentId: string; reminder:
     setPending(action)
     setError('')
     try {
-      const result = await manageReminderAction(agentId, reminder.id, action)
+      const result = await manageReminderAction(workspaceId, agentId, reminder.id, action)
       if (result.error) setError(result.error)
       else {
         toast.success(result.message || 'Reminder updated')
@@ -115,7 +119,7 @@ export function ReminderCard({ agentId, reminder }: { agentId: string; reminder:
     setDeliveryPending(true)
     setDeliveryError('')
     try {
-      const result = await getReminderDeliveriesAction(agentId, reminder.id)
+      const result = await getReminderDeliveriesAction(workspaceId, agentId, reminder.id)
       if (result.error) setDeliveryError(result.error)
       else setDeliveries(result.deliveries || [])
     } catch (err) { setDeliveryError(err instanceof Error ? err.message : 'Delivery history could not be loaded') }

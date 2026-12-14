@@ -23,7 +23,7 @@ export async function processPendingLearningJob(): Promise<void> {
           SELECT 1 FROM learning_jobs earlier JOIN messages old ON old.id = earlier.message_id
           LEFT JOIN messages prior ON prior.id = old.reply_to_message_id
           WHERE earlier.completed_at IS NULL AND (earlier.attempts < 5 OR earlier.leased_until > now())
-            AND earlier.payload->>'agentId' = job.payload->>'agentId'
+            AND earlier.payload->>'orgId' = job.payload->>'orgId'
             AND earlier.payload->>'endUserId' = job.payload->>'endUserId'
             AND (coalesce(prior.created_at, old.created_at), coalesce(prior.id, old.id))
               < (coalesce(source.created_at, message.created_at), coalesce(source.id, message.id))

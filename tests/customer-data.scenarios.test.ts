@@ -151,7 +151,7 @@ describe('customer data real-world journeys', () => {
     expect((await db.select().from(ingestionJobs).where(eq(ingestionJobs.documentId, documentId)))[0]).toMatchObject({ sourceText: null, completedAt: expect.any(Date) })
   })
 
-  it('combines company policy with each agent and customer collection while excluding another agent and organization', async () => {
+  it('shares the same customer’s files across agents while keeping SOPs and organizations separate', async () => {
     const sales = await organization('scenario-company-scopes')
     const second = await request('POST', '/agents', sales.key, { name: 'Support assistant' })
     const support = { ...sales, agentId: second.data.agent.id, privateKbId: second.data.privateKbId }
@@ -169,12 +169,29 @@ describe('customer data real-world journeys', () => {
       [outsider, credential(other, 'alice'), 'Other company Alice: unrelated credit record.'],
     ] as const
     for (const [kbId, key, text] of entries) await ingest(kbId, key, text)
-    expect(await contents(sales, 'alice')).toEqual([entries[0][2], entries[1][2], entries[3][2]].sort())
-    expect(await contents(support, 'alice')).toEqual([entries[0][2], entries[2][2], entries[4][2]].sort())
+    expect(await contents(sales, 'alice')).toEqual([entries[0][2], entries[1][2], entries[3][2], entries[4][2]].sort())
+    expect(await contents(support, 'alice')).toEqual([entries[0][2], entries[2][2], entries[3][2], entries[4][2]].sort())
     expect(await contents(sales, 'bob')).toEqual([entries[0][2], entries[1][2]].sort())
     expect(await contents(support, 'alice', 'group')).toEqual([entries[0][2], entries[2][2]].sort())
     const collections = await request('GET', `/agents/${sales.agentId}/knowledge-bases`, credential(sales, 'alice'))
-    expect(collections.data.map((kb: any) => kb.id).sort()).toEqual([shared.data.id, sales.privateKbId, aliceSales].sort())
+    expect(collections.data.map((kb: any) => kb.id).sort()).toEqual([shared.data.id, sales.privateKbId, aliceSales, aliceSupport].sort())
+    const overview = await request('GET', `/agents/${sales.agentId}/knowledge-bases`, sales.key)
+    expect(overview.data.map((kb: any) => kb.id)).toEqual([sales.privateKbId, shared.data.id])
+    const path = `/agents/${support.agentId}/customer-knowledge-bases`
+    for (const response of [
+      await request('GET', path, credential(sales, 'alice')),
+      await request('GET', path, sales.key),
+      await request('GET', path + '?endUserId=alice', sales.key),
+    ]) {
+      expect(response.data.map((kb: any) => kb.id).sort()).toEqual([aliceSales, aliceSupport].sort())
+    }
+    expect((await request('GET', path, credential(sales, 'bob'))).data).toEqual([])
+    const answer = await executeTool(toolContext(support, 'alice'), {
+      id: 'receipt', name: 'search_knowledge', arguments: JSON.stringify({ query: 'my discount' }),
+    })
+    expect(answer.content).toContain(entries[3][2])
+    expect(answer.content).not.toContain(entries[1][2])
+    expect(answer.content).not.toContain(entries[5][2])
     expect((await request('GET', `/knowledge-bases/${aliceSales}/documents`, other.key)).status).toBe(404)
   })
 

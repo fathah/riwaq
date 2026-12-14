@@ -1,21 +1,22 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { and, desc, eq, isNotNull, isNull, or } from 'drizzle-orm'
+import { and, desc, eq, isNotNull, or, sql } from 'drizzle-orm'
 import { db } from '../db/client'
-import { knowledgeBases, agentKnowledgeBases } from '../db/schema'
+import { knowledgeBases, agentKnowledgeBases, endUsers } from '../db/schema'
 import { orgAuth } from '../middleware/auth'
 import { getAgentInOrg, getKbInOrg } from '../db/guards'
 import { pageParams } from '../lib/pagination'
+import { isUuid } from '../lib/uuid'
 import type { AppEnv } from '../types'
-import { assertKnowledgeAccess, knowledgeCustomer } from '../lib/knowledge-access'
+import { assertKnowledgeAccess, businessKnowledge, knowledgeCustomer } from '../lib/knowledge-access'
 import { ensureEndUser } from '../services/users'
 
 // Org is implicit from the API key, so KB endpoints don't repeat /organizations/:id.
 export const knowledgeBasesRoute = new Hono<AppEnv>()
 knowledgeBasesRoute.use('*', orgAuth)
 
-const createSchema = z.object({ name: z.string().trim().min(1).max(300) }).strict()
-const customerSchema = z.object({ name: z.string().trim().min(1).max(300), endUserId: z.string().trim().min(1).max(500).optional() }).strict()
+const createSchema = z.object({ name: z.string().trim().min(1).max(300).refine(value => !value.includes('\0')) }).strict()
+const customerSchema = createSchema.extend({ endUserId: z.string().trim().min(1).max(500).optional() })
 const linkSchema = z.object({ knowledgeBaseId: z.string().uuid() })
 
 // Create a shared KB. Shared knowledge is immediately readable by every agent in
@@ -38,17 +39,35 @@ knowledgeBasesRoute.get('/knowledge-bases', async (c) => {
   const orgId = c.get('orgId')
   const customer = knowledgeCustomer(c)
   const { limit, offset } = pageParams((n) => c.req.query(n))
+  const search = c.req.query('search')?.trim()
+  if (search && (search.length > 300 || search.includes('\0'))) return c.json({ error: 'invalid search' }, 400)
   const rows = await db
     .select()
     .from(knowledgeBases)
-    .where(and(eq(knowledgeBases.orgId, orgId), customer === undefined ? undefined : eq(knowledgeBases.endUserId, customer)))
-    .orderBy(desc(knowledgeBases.createdAt))
+    .where(and(
+      eq(knowledgeBases.orgId, orgId),
+      customer === undefined ? undefined : eq(knowledgeBases.endUserId, customer),
+      search ? or(
+        sql`strpos(lower(${knowledgeBases.name}), lower(${search})) > 0`,
+        isUuid(search) ? eq(knowledgeBases.id, search) : undefined,
+      ) : undefined,
+    ))
+    .orderBy(desc(knowledgeBases.createdAt), desc(knowledgeBases.id))
     .limit(limit)
     .offset(offset)
   return c.json(rows)
 })
 
-// Agent knowledge, plus customer collections limited by the caller's identity.
+// Resolve a dashboard deep link independently of the current list page.
+knowledgeBasesRoute.get('/knowledge-bases/:kbId', async (c) => {
+  if (knowledgeCustomer(c) !== undefined) return c.json({ error: 'organization operator access required' }, 403)
+  const kb = await getKbInOrg(c.req.param('kbId'), c.get('orgId'))
+  if (!kb) return c.json({ error: 'knowledge base not found' }, 404)
+  return c.json(kb)
+})
+
+// Business overview. Only include personal collections for an authenticated
+// customer. Operators have a separate paginated customer directory below.
 knowledgeBasesRoute.get('/agents/:id/knowledge-bases', async (c) => {
   const orgId = c.get('orgId')
   const customer = knowledgeCustomer(c)
@@ -68,15 +87,54 @@ knowledgeBasesRoute.get('/agents/:id/knowledge-bases', async (c) => {
       and(
         eq(knowledgeBases.orgId, orgId),
         or(
-          and(isNull(knowledgeBases.endUserId), or(eq(knowledgeBases.isDefault, false), eq(knowledgeBases.agentId, agent.id))),
-          and(eq(knowledgeBases.agentId, agent.id), customer === undefined ? isNotNull(knowledgeBases.endUserId) : eq(knowledgeBases.endUserId, customer)),
+          businessKnowledge(agent.id),
+          customer === undefined ? undefined : eq(knowledgeBases.endUserId, customer),
         ),
       ),
     )
+    .orderBy(desc(knowledgeBases.isDefault), desc(knowledgeBases.createdAt), desc(knowledgeBases.id))
   return c.json(rows)
 })
 
-// Customer content is never an organization-wide shared KB or an agent default.
+function customerCollections(orgId: string, endUserId: string | undefined, limit: number, offset: number) {
+  return db.select().from(knowledgeBases)
+    .where(and(eq(knowledgeBases.orgId, orgId), isNotNull(knowledgeBases.endUserId),
+      endUserId === undefined ? undefined : eq(knowledgeBases.endUserId, endUserId)))
+    .orderBy(desc(knowledgeBases.createdAt), desc(knowledgeBases.id)).limit(limit).offset(offset)
+}
+
+// Operators can attach a receipt or other personal documents before the customer
+// chooses an agent. This path requires an existing customer in the selected org.
+knowledgeBasesRoute.get('/users/:userId/knowledge-bases', async c => {
+  if (knowledgeCustomer(c) !== undefined) return c.json({ error: 'organization operator access required' }, 403)
+  const orgId = c.get('orgId')
+  const endUserId = c.req.param('userId')
+  const [user] = await db.select({ id: endUsers.id }).from(endUsers)
+    .where(and(eq(endUsers.orgId, orgId), eq(endUsers.id, endUserId))).limit(1)
+  if (!user) return c.json({ error: 'user not found' }, 404)
+  const { limit, offset } = pageParams(name => c.req.query(name))
+  return c.json(await customerCollections(orgId, user.id, limit, offset))
+})
+
+knowledgeBasesRoute.post('/users/:userId/knowledge-bases', async c => {
+  if (knowledgeCustomer(c) !== undefined) return c.json({ error: 'organization operator access required' }, 403)
+  const orgId = c.get('orgId')
+  const endUserId = c.req.param('userId')
+  const parsed = createSchema.safeParse(await c.req.json().catch(() => null))
+  if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400)
+  const kb = await db.transaction(async tx => {
+    const [user] = await tx.select({ id: endUsers.id }).from(endUsers)
+      .where(and(eq(endUsers.orgId, orgId), eq(endUsers.id, endUserId))).limit(1).for('key share')
+    if (!user) return null
+    const [created] = await tx.insert(knowledgeBases)
+      .values({ orgId, name: parsed.data.name, endUserId: user.id, isDefault: false }).returning()
+    return created
+  })
+  if (!kb) return c.json({ error: 'user not found' }, 404)
+  return c.json(kb, 201)
+})
+
+// Record the originating agent, but ownership is the organization and customer.
 knowledgeBasesRoute.post('/agents/:id/customer-knowledge-bases', async c => {
   const orgId = c.get('orgId')
   const customer = knowledgeCustomer(c)
@@ -104,10 +162,7 @@ knowledgeBasesRoute.get('/agents/:id/customer-knowledge-bases', async c => {
     return c.json({ error: 'endUserId must match the authenticated customer' }, 403)
   const endUserId = customer ?? requested
   const { limit, offset } = pageParams(name => c.req.query(name))
-  return c.json(await db.select().from(knowledgeBases)
-    .where(and(eq(knowledgeBases.orgId, orgId), eq(knowledgeBases.agentId, agent.id), isNotNull(knowledgeBases.endUserId),
-      endUserId === undefined ? undefined : eq(knowledgeBases.endUserId, endUserId)))
-    .orderBy(desc(knowledgeBases.createdAt), desc(knowledgeBases.id)).limit(limit).offset(offset))
+  return c.json(await customerCollections(orgId, endUserId, limit, offset))
 })
 
 knowledgeBasesRoute.delete('/knowledge-bases/:kbId', async c => {

@@ -1,5 +1,7 @@
 import { requireDashboardConfig } from './config'
-import { getSelectedOrganizationId } from './auth'
+import { getSelectedOrganizationId, isDashboardAuthenticated } from './auth'
+import { cache } from 'react'
+import { redirect } from 'next/navigation'
 
 export type Organization = {
   id: string
@@ -15,6 +17,9 @@ export type UsageSnapshot = {
     outputTokens: number
     estimatedCostMicros: number
     documents: number
+    agents: number
+    knowledgeBases: number
+    sharedKnowledgeBases: number
     storedChars: number
     updatedAt: string | null
   }
@@ -86,8 +91,8 @@ export type UserIdentity = {
 }
 
 export type UserMemory = AgentMemory & {
-  agentId: string
-  agentName: string
+  agentId: string | null
+  agentName: string | null
   endUserId: string
 }
 
@@ -224,15 +229,24 @@ export class RiwaqApiError extends Error {
   }
 }
 
+// Next can render a page in parallel with its layout. Check the session at
+// the data boundary before using server-held credentials in either render.
+const checkSession = cache(async () => {
+  if (!await isDashboardAuthenticated()) redirect('/')
+})
+
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  await checkSession()
   const { apiUrl, apiKey, adminToken } = requireDashboardConfig()
   const headers = new Headers(init.headers)
   const selectedOrganizationId = adminToken ? await getSelectedOrganizationId() : null
   if (adminToken && selectedOrganizationId) {
     headers.set('x-admin-token', adminToken)
     headers.set('x-riwaq-organization-id', selectedOrganizationId)
-  } else {
+  } else if (apiKey) {
     headers.set('authorization', `Bearer ${apiKey}`)
+  } else if (path !== '/ready') {
+    redirect('/organizations')
   }
   headers.set('accept', 'application/json')
   if (init.body && !(init.body instanceof FormData) && !headers.has('content-type')) headers.set('content-type', 'application/json')
@@ -251,10 +265,37 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   return payload as T
 }
 
-async function organizationAdminRequest<T>(organizationId: string, path: string, init: RequestInit): Promise<T> {
+const playgroundUserId = 'riwaq-console-playground'
+
+async function issuePlaygroundToken() {
+  const issue = () => request<{ token: string }>(`/users/${playgroundUserId}/token`, {
+    method: 'POST', body: JSON.stringify({ expiresInSeconds: 300 }),
+  })
+  try {
+    return await issue()
+  } catch (error) {
+    if (!(error instanceof RiwaqApiError) || error.status !== 404) throw error
+    await connectUser({ userId: playgroundUserId })
+    return issue()
+  }
+}
+
+async function playgroundRequest<T>(path: string, init: RequestInit): Promise<T> {
+  await checkSession()
   const { apiUrl, adminToken } = requireDashboardConfig()
-  if (!adminToken) return request<T>(path, init)
   const headers = new Headers(init.headers)
+  if (!adminToken) {
+    // A business console can only act as its own playground customer. Keep
+    // the short-lived credential on the server for this single operation.
+    try {
+      headers.set('x-end-user-token', (await issuePlaygroundToken()).token)
+    } catch (error) {
+      // Local development servers can explicitly run without token signing.
+      if (!(error instanceof RiwaqApiError) || error.status !== 503 || error.message !== 'End-user token signing is not configured') throw error
+    }
+    return request<T>(path, { ...init, headers })
+  }
+  const organizationId = (await getOrganization()).id
   headers.set('x-admin-token', adminToken)
   headers.set('x-riwaq-organization-id', organizationId)
   headers.set('accept', 'application/json')
@@ -274,6 +315,7 @@ async function organizationAdminRequest<T>(organizationId: string, path: string,
 }
 
 async function adminRequest<T>(path: string, init: RequestInit = {}): Promise<T> {
+  await checkSession()
   const { apiUrl, adminToken } = requireDashboardConfig()
   if (!adminToken) throw new RiwaqApiError('Organization management requires RIWAQ_ADMIN_TOKEN', 403)
   const headers = new Headers(init.headers)
@@ -301,16 +343,30 @@ export async function getReady() {
   throw new Error('Riwaq API is not ready')
 }
 
-export function getOrganization() {
+export const getOrganization = cache(async () => {
   return request<Organization>('/organizations/me')
+})
+
+export const getActiveOrganization = cache(async () => {
+  const { apiKey, adminToken } = requireDashboardConfig()
+  if (!apiKey && adminToken && !await getSelectedOrganizationId()) return null
+  return getOrganization()
+})
+
+export async function matchesWorkspace(expected: unknown) {
+  return typeof expected === 'string' && !!expected && expected === (await getActiveOrganization())?.id
 }
 
 export function getUsage() {
   return request<UsageSnapshot>('/organizations/usage')
 }
 
-export function getAgents() {
-  return request<Agent[]>('/agents?limit=200')
+function directoryParams(search: string, offset: number, limit: number) {
+  return new URLSearchParams({ limit: String(limit), offset: String(offset), ...(search ? { search } : {}) })
+}
+
+export function getAgents(search = '', offset = 0, limit = 51) {
+  return request<Agent[]>(`/agents?${directoryParams(search, offset, limit)}`)
 }
 
 export function getAgent(agentId: string) {
@@ -329,20 +385,46 @@ export function getAgentChannels(agentId: string) {
   return request<AgentChannel[]>(`/agents/${encodeURIComponent(agentId)}/channels`)
 }
 
-export function getAgentMemories(agentId: string) {
-  return request<AgentMemory[]>(`/agents/${encodeURIComponent(agentId)}/memories?limit=200`)
+export function getAgentMemories(agentId: string, offset: number, limit: number, scope: 'agent' | 'all') {
+  const query = directoryParams('', offset, limit)
+  if (scope === 'agent') query.set('scope', 'agent')
+  return request<AgentMemory[]>(`/agents/${encodeURIComponent(agentId)}/memories?${query}`)
 }
 
-export function getUsers() {
-  return request<EndUser[]>('/users?limit=200')
+export function getUsers(search = '', offset = 0, limit = 51) {
+  return request<EndUser[]>(`/users?${directoryParams(search, offset, limit)}`)
 }
 
 export function getUser(userId: string) {
   return request<EndUserDetail>(`/users/${encodeURIComponent(userId)}`)
 }
 
-export function getUserMemories(userId: string) {
-  return request<UserMemory[]>(`/users/${encodeURIComponent(userId)}/memories?limit=200`)
+export function getUserCollections(userId: string, offset: number, limit: number) {
+  return request<KnowledgeBase[]>(`/users/${encodeURIComponent(userId)}/knowledge-bases?offset=${offset}&limit=${limit}`)
+}
+
+export function createUserCollection(userId: string, name: string) {
+  return request<KnowledgeBase>(`/users/${encodeURIComponent(userId)}/knowledge-bases`, {
+    method: 'POST', body: JSON.stringify({ name }),
+  })
+}
+
+export function getUserMemories(userId: string, offset = 0, limit = 51) {
+  return request<UserMemory[]>(`/users/${encodeURIComponent(userId)}/memories?limit=${limit}&offset=${offset}`)
+}
+
+export function saveUserMemory(userId: string, fact: string, memoryId?: string) {
+  return request<UserMemory>(`/users/${encodeURIComponent(userId)}/memories${memoryId ? '/' + encodeURIComponent(memoryId) : ''}`, {
+    method: memoryId ? 'PATCH' : 'POST', body: JSON.stringify({ fact }), signal: AbortSignal.timeout(90_000),
+  })
+}
+
+export function deleteUserMemory(userId: string, memoryId: string) {
+  return request(`/users/${encodeURIComponent(userId)}/memories/${encodeURIComponent(memoryId)}`, { method: 'DELETE' })
+}
+
+export function forgetUserMemories(userId: string) {
+  return request(`/users/${encodeURIComponent(userId)}/memories`, { method: 'DELETE' })
 }
 
 export function connectUser(input: {
@@ -372,12 +454,16 @@ export function disconnectUserIdentity(userId: string, identityId: string) {
   })
 }
 
-export function getKnowledgeBases() {
-  return request<KnowledgeBase[]>('/knowledge-bases?limit=200')
+export function getKnowledgeBases(search = '', offset = 0, limit = 51) {
+  return request<KnowledgeBase[]>(`/knowledge-bases?${directoryParams(search, offset, limit)}`)
 }
 
-export function getKnowledgeDocuments(knowledgeBaseId: string) {
-  return request<KnowledgeDocument[]>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents?limit=200`)
+export function getKnowledgeBase(id: string) {
+  return request<KnowledgeBase>(`/knowledge-bases/${encodeURIComponent(id)}`)
+}
+
+export function getKnowledgeDocuments(knowledgeBaseId: string, offset = 0, limit = 51) {
+  return request<KnowledgeDocument[]>(`/knowledge-bases/${encodeURIComponent(knowledgeBaseId)}/documents?limit=${limit}&offset=${offset}`)
 }
 
 export function getKnowledgeDocument(knowledgeBaseId: string, documentId: string) {
@@ -397,14 +483,12 @@ export function deleteKnowledgeDocument(knowledgeBaseId: string, documentId: str
 }
 
 export async function chatWithAgent(agentId: string, input: { message: string; conversationId?: string; timezone?: string }) {
-  const selectedOrganizationId = await getSelectedOrganizationId()
-  const organizationId = selectedOrganizationId ?? (await getOrganization()).id
-  return organizationAdminRequest<ChatResult>(organizationId, `/agents/${encodeURIComponent(agentId)}/chat`, {
+  return playgroundRequest<ChatResult>(`/agents/${encodeURIComponent(agentId)}/chat`, {
     method: 'POST',
     signal: AbortSignal.timeout(90_000),
     body: JSON.stringify({
       message: input.message,
-      endUserId: 'riwaq-console-playground',
+      endUserId: playgroundUserId,
       ...(input.conversationId ? { conversationId: input.conversationId } : {}),
       ...(input.timezone ? { timezone: input.timezone } : {}),
     }),
@@ -423,9 +507,7 @@ export type PlaygroundFeedback = {
 }
 
 export async function ratePlaygroundMessage(messageId: string, rating: 'up' | 'down', correction?: string | null) {
-  const selectedOrganizationId = await getSelectedOrganizationId()
-  const organizationId = selectedOrganizationId ?? (await getOrganization()).id
-  return organizationAdminRequest<PlaygroundFeedback>(organizationId, `/messages/${encodeURIComponent(messageId)}/feedback`, {
+  return playgroundRequest<PlaygroundFeedback>(`/messages/${encodeURIComponent(messageId)}/feedback`, {
     method: 'POST',
     body: JSON.stringify({ rating, correction }),
     signal: AbortSignal.timeout(90_000),
@@ -509,13 +591,6 @@ export function deleteAgentMemory(agentId: string, memoryId: string) {
   })
 }
 
-export function forgetAgentUser(agentId: string, endUserId: string) {
-  const query = new URLSearchParams({ endUserId })
-  return request<{ ok: true; deleted: number }>(`/agents/${encodeURIComponent(agentId)}/memories?${query}`, {
-    method: 'DELETE',
-  })
-}
-
 export function connectTelegram(agentId: string, token: string) {
   return request<AgentChannel>(`/agents/${encodeURIComponent(agentId)}/channels/telegram`, {
     method: 'POST',
@@ -543,9 +618,9 @@ export function organizationManagementEnabled(): boolean {
   return !!requireDashboardConfig().adminToken
 }
 
-export function getManagedOrganizations() {
+export const getManagedOrganizations = cache(async () => {
   return adminRequest<ManagedOrganization[]>('/admin/organizations')
-}
+})
 
 export function createManagedOrganization(name: string) {
   return adminRequest<Pick<ManagedOrganization, 'id' | 'name' | 'createdAt'> & { apiKey: string }>('/organizations', { method: 'POST', body: JSON.stringify({ name }) })

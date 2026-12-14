@@ -2,6 +2,7 @@ import { Hono } from 'hono'
 import { z } from 'zod'
 import { pageParams } from '../lib/pagination'
 import { isUuid } from '../lib/uuid'
+import { whatsappSenderSchema } from '../lib/whatsapp'
 import { orgAuth } from '../middleware/auth'
 import {
   connectEndUser,
@@ -36,7 +37,9 @@ const updateSchema = z.object({ displayName: z.string().trim().max(200).nullable
 
 usersRoute.get('/users', async (c) => {
   const { limit, offset } = pageParams((name) => c.req.query(name))
-  return c.json(await listEndUsers(c.get('orgId'), limit, offset))
+  const search = c.req.query('search')?.trim()
+  if (search && (search.length > 500 || search.includes('\0'))) return c.json({ error: 'Invalid search term' }, 400)
+  return c.json(await listEndUsers(c.get('orgId'), limit, offset, search))
 })
 
 // Idempotently create a canonical organization user and, optionally, attach an
@@ -45,6 +48,18 @@ usersRoute.get('/users', async (c) => {
 usersRoute.post('/users/connect', async (c) => {
   const parsed = connectSchema.safeParse(await c.req.json().catch(() => ({})))
   if (!parsed.success) return c.json({ error: parsed.error.flatten() }, 400)
+  if (parsed.data.provider === 'telegram' && (
+    (parsed.data.namespace && parsed.data.namespace !== 'default') ||
+    !/^[1-9]\d*$/.test(parsed.data.externalUserId!) || !Number.isSafeInteger(Number(parsed.data.externalUserId))
+  )) return c.json({ error: 'Use a numeric Telegram sender ID and the default namespace' }, 400)
+  if (parsed.data.provider === 'whatsapp') {
+    if (!parsed.data.namespace || parsed.data.namespace === 'default')
+      return c.json({ error: 'Use the WhatsApp Business Account ID as namespace' }, 400)
+    const sender = whatsappSenderSchema.safeParse(parsed.data.externalUserId?.replace(/^\+(?=\d)/, ''))
+    if (!sender.success)
+      return c.json({ error: 'Use a WhatsApp phone number with country code or a business-scoped user ID' }, 400)
+    parsed.data.externalUserId = sender.data
+  }
   return c.json(await connectEndUser({ orgId: c.get('orgId'), ...parsed.data }))
 })
 

@@ -9,7 +9,7 @@ export default async function PlaygroundPage() {
       <header className="page-header">
         <div><span className="eyebrow">Test your assistant</span><h2>Playground</h2><p>Chat with an agent in the active organization and inspect its sources and token usage.</p></div>
       </header>
-      <Playground agents={agents} />
+      <Playground agents={agents.map(({ id, name, model }) => ({ id, label: name, model }))} />
     </div>
   )
 }

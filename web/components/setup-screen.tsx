@@ -30,7 +30,7 @@ export function SetupScreen({ issues, apiUrl, connectionError = false }: SetupSc
         <article className="setup-card">
           <span className="step-number">01</span>
           <h2>Create an organization</h2>
-          <p>Skip this if you already have an organization API key.</p>
+          <p>Host operators can skip this step and create organizations in the dashboard with an admin token.</p>
           <pre><code>{`curl -X POST ${displayUrl}/organizations \\\n  -H "content-type: application/json" \\\n  -H "x-admin-token: $ADMIN_TOKEN" \\\n  -d '{"name":"My organization"}'`}</code></pre>
           <small>Save the returned <code>apiKey</code>. Riwaq displays it only once.</small>
         </article>
@@ -39,8 +39,8 @@ export function SetupScreen({ issues, apiUrl, connectionError = false }: SetupSc
           <span className="step-number">02</span>
           <h2>Set web environment variables</h2>
           <p>Use <code>web/.env.local</code> for local development or the root <code>.env</code> with Docker Compose.</p>
-          <pre><code>{`RIWAQ_API_URL=${displayUrl}\nRIWAQ_API_KEY=riwaq_replace_me\nRIWAQ_ADMIN_TOKEN=copy_api_admin_token\nRIWAQ_DASHBOARD_TOKEN=replace_with_32_plus_chars`}</code></pre>
-          <small>The admin token enables organization management. Generate the dashboard access token with <code>openssl rand -hex 32</code>.</small>
+          <pre><code>{`RIWAQ_API_URL=${displayUrl}\nRIWAQ_API_KEY=\nRIWAQ_ADMIN_TOKEN=copy_api_admin_token\nRIWAQ_DASHBOARD_TOKEN=replace_with_32_plus_chars`}</code></pre>
+          <small>Use the admin token for a host console. To limit a console to one business, set only its API key and omit the admin token. Generate a unique dashboard access token with <code>openssl rand -hex 32</code>.</small>
         </article>
 
         <article className="setup-card">

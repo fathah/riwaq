@@ -1,7 +1,7 @@
 import { logError } from '../lib/log-error'
 import { Hono } from 'hono'
 import type { Context } from 'hono'
-import { and, asc, desc, eq, inArray, isNull, or } from 'drizzle-orm'
+import { and, asc, desc, eq, inArray } from 'drizzle-orm'
 import { db } from '../db/client'
 import { chunks, documents, knowledgeBases } from '../db/schema'
 import { orgAuth } from '../middleware/auth'
@@ -14,7 +14,7 @@ import type { AppEnv } from '../types'
 import { assertStorageQuota, lockOrganizationStorage, QuotaExceededError } from '../services/usage'
 import { isUuid } from '../lib/uuid'
 import { pageParams } from '../lib/pagination'
-import { assertKnowledgeAccess, knowledgeCustomer } from '../lib/knowledge-access'
+import { approvedPublication, assertKnowledgeAccess, knowledgeCustomer } from '../lib/knowledge-access'
 import { ingestionJobs } from '../db/ingestion-schema'
 import { encryptSecret, encryptionEnabled } from '../lib/crypto'
 
@@ -33,21 +33,22 @@ const MAX_UPLOAD_BYTES = Math.min(
 const MAX_TEXT_CHARS = 5_000_000 // ~5 MB of extracted text
 const MAX_NAME_LEN = 300
 
-function accessibleKbIds(orgId: string, customer: string | undefined, write = false) {
+function accessibleKbIds(orgId: string, customer: string | undefined) {
   return db.select({ id: knowledgeBases.id }).from(knowledgeBases).where(and(
     eq(knowledgeBases.orgId, orgId),
-    customer === undefined ? undefined : write ? eq(knowledgeBases.endUserId, customer)
-      : or(isNull(knowledgeBases.endUserId), eq(knowledgeBases.endUserId, customer)),
+    customer === undefined ? undefined : eq(knowledgeBases.endUserId, customer),
   ))
 }
 
-// Customers can monitor their own uploads. Business documents, including
-// quarantined learned answers, must pass the same ready check as chat search.
+// Customer credentials allow direct access to their own files and explicitly
+// published answers. An agent can use business files in chat without granting
+// customers the ability to download the full operating procedures by ID.
 function readableDocuments(kb: typeof knowledgeBases.$inferSelect, customer: string | undefined) {
+  const publishedOnly = customer !== undefined && kb.endUserId === null
   return and(
     eq(documents.knowledgeBaseId, kb.id),
-    inArray(documents.knowledgeBaseId, accessibleKbIds(kb.orgId, customer)),
-    customer !== undefined && kb.endUserId === null ? eq(documents.status, 'ready') : undefined,
+    inArray(documents.knowledgeBaseId, accessibleKbIds(kb.orgId, publishedOnly ? undefined : customer)),
+    publishedOnly ? approvedPublication() : undefined,
   )
 }
 
@@ -219,7 +220,7 @@ documentsRoute.get('/knowledge-bases/:kbId/documents', async (c) => {
     .select()
     .from(documents)
     .where(readableDocuments(kb, customer))
-    .orderBy(desc(documents.createdAt))
+    .orderBy(desc(documents.createdAt), desc(documents.id))
     .limit(limit)
     .offset(offset)
   return c.json(rows)
@@ -282,7 +283,7 @@ documentsRoute.delete('/knowledge-bases/:kbId/documents/:docId', async (c) => {
     // linked answer. The FK update reopens review in the same transaction.
     await lockOrganizationStorage(orgId, tx)
     return tx.delete(documents)
-      .where(and(eq(documents.id, docId), eq(documents.knowledgeBaseId, kb.id), inArray(documents.knowledgeBaseId, accessibleKbIds(orgId, customer, true))))
+      .where(and(eq(documents.id, docId), eq(documents.knowledgeBaseId, kb.id), inArray(documents.knowledgeBaseId, accessibleKbIds(orgId, customer))))
       .returning({ id: documents.id })
   })
   if (deleted.length === 0) return c.json({ error: 'document not found' }, 404)

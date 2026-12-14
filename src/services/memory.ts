@@ -1,6 +1,6 @@
 import { and, desc, eq, isNull, notInArray, or, sql, cosineDistance } from 'drizzle-orm'
 import { db } from '../db/client'
-import { conversations, memories, memoryState, messages } from '../db/schema'
+import { agents, endUsers, conversations, memories, memoryState, messages } from '../db/schema'
 import { embed, embedOne } from '../lib/embeddings'
 import { complete, type LlmConfig, type Usage } from '../lib/llm'
 import { env } from '../env'
@@ -26,36 +26,83 @@ const publicMemorySelection = {
 // An explicit edit supersedes any automatic source attached to the previous text.
 const explicitEdit = { sourceCreatedAt: null, sourceMessageId: null, updatedAt: sql`now()` }
 
-/** Operator-facing memory management. Embeddings are intentionally never part
- * of the returned shape. Ownership is established by the route's agent guard. */
-export function listMemories(agentId: string, limit: number, offset: number): Promise<PublicMemory[]> {
+type MemoryTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+export type CustomerOwner = { orgId: string; endUserId: string }
+type MemoryOwner = string | CustomerOwner
+
+// Derive the organization from the agent. A client cannot supply an alternative
+// organization ID alongside an agent to expand its memory scope.
+async function agentOrganization(agentId: string): Promise<string> {
+  const [row] = await db.select({ id: agents.orgId }).from(agents).where(eq(agents.id, agentId)).limit(1)
+  if (!row) throw new Error('Agent not found')
+  return row.id
+}
+
+export const customerFacts = (orgId: string, endUserId: string) =>
+  and(eq(memories.orgId, orgId), eq(memories.endUserId, endUserId))
+
+function accessibleFacts(orgId: string, agentId: string, endUserId?: string) {
+  return and(
+    eq(memories.orgId, orgId),
+    or(
+      endUserId === undefined ? sql`${memories.endUserId} IS NOT NULL` : eq(memories.endUserId, endUserId),
+      and(isNull(memories.endUserId), eq(memories.agentId, agentId)),
+    ),
+  )
+}
+
+/** Operator view of customer facts in this organization and this agent's own facts. */
+export async function listMemories(
+  agentId: string,
+  limit: number,
+  offset: number,
+  scope: 'agent' | 'all' = 'all',
+): Promise<PublicMemory[]> {
+  const orgId = await agentOrganization(agentId)
+  const where =
+    scope === 'agent'
+      ? and(eq(memories.orgId, orgId), eq(memories.agentId, agentId), isNull(memories.endUserId))
+      : accessibleFacts(orgId, agentId)
   return db
     .select(publicMemorySelection)
     .from(memories)
-    .where(eq(memories.agentId, agentId))
-    .orderBy(desc(memories.updatedAt))
+    .where(where)
+    .orderBy(desc(memories.updatedAt), desc(memories.id))
     .limit(limit)
     .offset(offset)
 }
 
-type MemoryTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
-const stateWhere = (agentId: string, endUserId: string) => and(eq(memoryState.agentId, agentId), eq(memoryState.endUserId, endUserId))
+const stateWhere = (orgId: string, endUserId: string) =>
+  and(eq(memoryState.orgId, orgId), eq(memoryState.endUserId, endUserId))
+
+export async function getCustomerRevision(orgId: string, endUserId: string): Promise<number> {
+  await db.insert(memoryState).values({ orgId, endUserId }).onConflictDoNothing()
+  const [state] = await db
+    .select({ revision: memoryState.revision })
+    .from(memoryState)
+    .where(stateWhere(orgId, endUserId))
+  return state!.revision
+}
 
 export async function getMemoryRevision(agentId: string, endUserId: string): Promise<number> {
-  await db.insert(memoryState).values({ agentId, endUserId }).onConflictDoNothing()
-  const [state] = await db.select({ revision: memoryState.revision }).from(memoryState).where(stateWhere(agentId, endUserId))
+  return getCustomerRevision(await agentOrganization(agentId), endUserId)
+}
+
+async function lockMemoryRevision(tx: MemoryTransaction, orgId: string, endUserId: string): Promise<number> {
+  await tx.insert(memoryState).values({ orgId, endUserId }).onConflictDoNothing()
+  const [state] = await tx
+    .select({ revision: memoryState.revision })
+    .from(memoryState)
+    .where(stateWhere(orgId, endUserId))
+    .for('update')
   return state!.revision
 }
 
-async function lockMemoryRevision(tx: MemoryTransaction, agentId: string, endUserId: string): Promise<number> {
-  await tx.insert(memoryState).values({ agentId, endUserId }).onConflictDoNothing()
-  const [state] = await tx.select({ revision: memoryState.revision }).from(memoryState)
-    .where(stateWhere(agentId, endUserId)).for('update')
-  return state!.revision
-}
-async function bumpMemoryRevision(tx: MemoryTransaction, agentId: string, endUserId: string): Promise<void> {
-  await tx.update(memoryState).set({ revision: sql`${memoryState.revision} + 1`, updatedAt: new Date() })
-    .where(stateWhere(agentId, endUserId))
+async function bumpMemoryRevision(tx: MemoryTransaction, orgId: string, endUserId: string): Promise<void> {
+  await tx
+    .update(memoryState)
+    .set({ revision: sql`${memoryState.revision} + 1`, updatedAt: new Date() })
+    .where(stateWhere(orgId, endUserId))
 }
 
 export type UserMemoryOperation = {
@@ -72,11 +119,16 @@ export type UserMemoryOperationResult = {
   alreadyApplied: boolean
   revision: number
 }
-type StoredMemoryOperation = { result: (Omit<PublicMemory, 'updatedAt'> & { updatedAt: string }) | null; revision: number }
-const memoryChangedError = () => new Error('Memory changed since this action was requested; list memories again.')
+type StoredMemoryOperation = {
+  result: (Omit<PublicMemory, 'updatedAt'> & { updatedAt: string }) | null
+  revision: number
+}
+const memoryChangedError = () =>
+  new Error('Memory changed since this action was requested; list memories again.')
 
 async function readMemoryOperation(
-  connection: typeof db | MemoryTransaction, input: UserMemoryOperation,
+  connection: typeof db | MemoryTransaction,
+  input: UserMemoryOperation,
 ): Promise<UserMemoryOperationResult | undefined> {
   const saved = await connection.execute<StoredMemoryOperation>(sql`
     SELECT result, revision FROM memory_operations
@@ -84,8 +136,11 @@ async function readMemoryOperation(
   `)
   const row = saved[0]
   if (!row) return undefined
-  return { alreadyApplied: true, revision: row.revision,
-    result: row.result ? { ...row.result, updatedAt: new Date(row.result.updatedAt) } : null }
+  return {
+    alreadyApplied: true,
+    revision: row.revision,
+    result: row.result ? { ...row.result, updatedAt: new Date(row.result.updatedAt) } : null,
+  }
 }
 
 /** Persist the mutation and its idempotency outcome in one transaction. Saved
@@ -93,14 +148,16 @@ async function readMemoryOperation(
  * never cause this older operation to execute again. Network work stays outside
  * the row lock; revision is checked again immediately before the mutation. */
 export async function applyUserMemoryOperation(input: UserMemoryOperation): Promise<UserMemoryOperationResult> {
-  if (!input.operationKey.trim() || input.operationKey.length > 2000) throw new Error('Invalid memory operation key')
+  if (!input.operationKey.trim() || input.operationKey.length > 2000)
+    throw new Error('Invalid memory operation key')
   const saved = await readMemoryOperation(db, input)
   if (saved) return saved
   if (!['remember', 'update', 'forget'].includes(input.kind)) throw new Error('Invalid memory operation')
   const fact = input.fact?.trim()
   if (input.kind !== 'forget' && (!fact || fact.length > 500)) throw new Error('Invalid memory fact')
   if (input.kind !== 'remember' && !input.memoryId) throw new Error('Memory not found for this user')
-  const observedRevision = await getMemoryRevision(input.agentId, input.endUserId)
+  const orgId = await agentOrganization(input.agentId)
+  const observedRevision = await getCustomerRevision(orgId, input.endUserId)
   const expectedRevision = input.expectedRevision ?? observedRevision
   if (expectedRevision !== observedRevision) {
     // Another invocation of this exact operation may have committed between
@@ -112,37 +169,57 @@ export async function applyUserMemoryOperation(input: UserMemoryOperation): Prom
   const embedding = input.kind === 'forget' ? undefined : await embedOne(fact!, 'document')
 
   return db.transaction(async (tx) => {
-    const revision = await lockMemoryRevision(tx, input.agentId, input.endUserId)
+    const revision = await lockMemoryRevision(tx, orgId, input.endUserId)
     const replay = await readMemoryOperation(tx, input)
     if (replay) return replay
     if (expectedRevision !== revision) throw memoryChangedError()
     let result: PublicMemory | null = null
-    const owner = and(eq(memories.agentId, input.agentId), eq(memories.endUserId, input.endUserId))
+    const owner = customerFacts(orgId, input.endUserId)
     if (input.kind === 'remember') {
       // Reaffirming an existing fact still fences older pending extraction.
-      const [existing] = await tx.select(publicMemorySelection).from(memories)
-        .where(and(owner, eq(memories.fact, fact!))).limit(1)
+      const [existing] = await tx
+        .select(publicMemorySelection)
+        .from(memories)
+        .where(and(owner, eq(memories.fact, fact!)))
+        .limit(1)
       if (existing) {
-        const [updated] = await tx.update(memories).set(explicitEdit)
-          .where(eq(memories.id, existing.id)).returning(publicMemorySelection)
+        const [updated] = await tx
+          .update(memories)
+          .set(explicitEdit)
+          .where(eq(memories.id, existing.id))
+          .returning(publicMemorySelection)
         result = updated!
       } else {
-        const [created] = await tx.insert(memories).values({ agentId: input.agentId, endUserId: input.endUserId,
-          fact: fact!, embedding: embedding! }).returning(publicMemorySelection)
+        await tx.insert(endUsers).values({ orgId, id: input.endUserId }).onConflictDoNothing()
+        const [created] = await tx
+          .insert(memories)
+          .values({
+            orgId,
+            agentId: input.agentId,
+            endUserId: input.endUserId,
+            fact: fact!,
+            embedding: embedding!,
+          })
+          .returning(publicMemorySelection)
         result = created!
       }
     } else if (input.kind === 'update') {
-      const [updated] = await tx.update(memories).set({ fact: fact!, embedding: embedding!, ...explicitEdit })
-        .where(and(owner, eq(memories.id, input.memoryId!))).returning(publicMemorySelection)
+      const [updated] = await tx
+        .update(memories)
+        .set({ fact: fact!, embedding: embedding!, ...explicitEdit })
+        .where(and(owner, eq(memories.id, input.memoryId!)))
+        .returning(publicMemorySelection)
       if (!updated) throw new Error('Memory not found for this user')
       result = updated
     } else {
-      const deleted = await tx.delete(memories).where(and(owner, eq(memories.id, input.memoryId!)))
+      const deleted = await tx
+        .delete(memories)
+        .where(and(owner, eq(memories.id, input.memoryId!)))
         .returning({ id: memories.id })
       if (!deleted.length) throw new Error('Memory not found for this user')
     }
-    await bumpMemoryRevision(tx, input.agentId, input.endUserId)
-    if (input.kind !== 'forget') await pruneWithin(tx, input.agentId, input.endUserId)
+    await bumpMemoryRevision(tx, orgId, input.endUserId)
+    if (input.kind !== 'forget') await pruneWithin(tx, orgId, input.endUserId)
     await tx.execute(sql`
       INSERT INTO memory_operations (agent_id, end_user_id, operation_key, result, revision)
       VALUES (${input.agentId}, ${input.endUserId}, ${input.operationKey}, ${JSON.stringify(result)}::jsonb, ${revision + 1})
@@ -151,86 +228,111 @@ export async function applyUserMemoryOperation(input: UserMemoryOperation): Prom
   })
 }
 
-export async function createMemory(input: {
-  agentId: string
-  endUserId: string | null
-  fact: string
-}): Promise<PublicMemory> {
-  const embedding = await embedOne(input.fact, 'document')
+export async function createMemory(
+  input: { fact: string } & ({ agentId: string; endUserId: string | null } | CustomerOwner),
+): Promise<PublicMemory> {
+  const agentId = 'agentId' in input ? input.agentId : null
+  const orgId = 'agentId' in input ? await agentOrganization(input.agentId) : input.orgId
+  const { endUserId, fact } = input
+  const embedding = await embedOne(fact, 'document')
   return db.transaction(async (tx) => {
-    if (input.endUserId !== null) {
-      await lockMemoryRevision(tx, input.agentId, input.endUserId)
-      await bumpMemoryRevision(tx, input.agentId, input.endUserId)
+    if (endUserId !== null) {
+      await tx.insert(endUsers).values({ orgId, id: endUserId }).onConflictDoNothing()
+      await lockMemoryRevision(tx, orgId, endUserId)
+      await bumpMemoryRevision(tx, orgId, endUserId)
     }
-    const [created] = await tx.insert(memories).values({ ...input, embedding }).returning(publicMemorySelection)
-    if (input.endUserId !== null) await pruneWithin(tx, input.agentId, input.endUserId)
+    const [created] = await tx
+      .insert(memories)
+      .values({ orgId, agentId, endUserId, fact, embedding })
+      .returning(publicMemorySelection)
+    if (endUserId !== null) await pruneWithin(tx, orgId, endUserId)
     return created!
   })
 }
 
-export async function updateMemory(agentId: string, memoryId: string, fact: string): Promise<PublicMemory | null> {
-  const [prior] = await db.select({ endUserId: memories.endUserId }).from(memories)
-    .where(and(eq(memories.id, memoryId), eq(memories.agentId, agentId)))
+async function findOwnedFact(owner: MemoryOwner, memoryId: string) {
+  const orgId = typeof owner === 'string' ? await agentOrganization(owner) : owner.orgId
+  const scope =
+    typeof owner === 'string' ? accessibleFacts(orgId, owner) : customerFacts(orgId, owner.endUserId)
+  const [prior] = await db
+    .select({ endUserId: memories.endUserId })
+    .from(memories)
+    .where(and(eq(memories.id, memoryId), scope))
+  if (!prior) return null
+  const where = and(
+    eq(memories.id, memoryId),
+    scope,
+    prior.endUserId === null ? isNull(memories.endUserId) : eq(memories.endUserId, prior.endUserId),
+  )
+  return { orgId, endUserId: prior.endUserId, where }
+}
+
+export async function updateMemory(
+  owner: MemoryOwner,
+  memoryId: string,
+  fact: string,
+): Promise<PublicMemory | null> {
+  const prior = await findOwnedFact(owner, memoryId)
   if (!prior) return null
   const embedding = await embedOne(fact, 'document')
   return db.transaction(async (tx) => {
-    if (prior.endUserId !== null) await lockMemoryRevision(tx, agentId, prior.endUserId)
-    const [updated] = await tx.update(memories).set({ fact, embedding, ...explicitEdit })
-      .where(and(eq(memories.id, memoryId), eq(memories.agentId, agentId),
-        prior.endUserId === null ? isNull(memories.endUserId) : eq(memories.endUserId, prior.endUserId)))
+    if (prior.endUserId !== null) await lockMemoryRevision(tx, prior.orgId, prior.endUserId)
+    const [updated] = await tx
+      .update(memories)
+      .set({ fact, embedding, ...explicitEdit })
+      .where(prior.where)
       .returning(publicMemorySelection)
-    if (updated && prior.endUserId !== null) await bumpMemoryRevision(tx, agentId, prior.endUserId)
+    if (updated && prior.endUserId !== null) await bumpMemoryRevision(tx, prior.orgId, prior.endUserId)
     return updated ?? null
   })
 }
 
-export async function deleteMemory(agentId: string, memoryId: string): Promise<boolean> {
-  const [prior] = await db.select({ endUserId: memories.endUserId }).from(memories)
-    .where(and(eq(memories.id, memoryId), eq(memories.agentId, agentId)))
+export async function deleteMemory(owner: MemoryOwner, memoryId: string): Promise<boolean> {
+  const prior = await findOwnedFact(owner, memoryId)
   if (!prior) return false
   return db.transaction(async (tx) => {
-    if (prior.endUserId !== null) await lockMemoryRevision(tx, agentId, prior.endUserId)
-    const deleted = await tx.delete(memories)
-      .where(and(eq(memories.id, memoryId), eq(memories.agentId, agentId),
-        prior.endUserId === null ? isNull(memories.endUserId) : eq(memories.endUserId, prior.endUserId)))
-      .returning({ id: memories.id })
-    if (deleted.length && prior.endUserId !== null) await bumpMemoryRevision(tx, agentId, prior.endUserId)
+    if (prior.endUserId !== null) await lockMemoryRevision(tx, prior.orgId, prior.endUserId)
+    const deleted = await tx.delete(memories).where(prior.where).returning({ id: memories.id })
+    if (deleted.length && prior.endUserId !== null) await bumpMemoryRevision(tx, prior.orgId, prior.endUserId)
     return deleted.length > 0
   })
 }
 
-export async function forgetUserMemories(agentId: string, endUserId: string): Promise<number> {
+export async function forgetCustomerMemories({ orgId, endUserId }: CustomerOwner): Promise<number> {
   return db.transaction(async (tx) => {
-    await lockMemoryRevision(tx, agentId, endUserId)
-    // Increment even when no facts exist: an older pending extraction must not
-    // recreate facts after the user asked us to forget them.
-    await bumpMemoryRevision(tx, agentId, endUserId)
-    const deleted = await tx.delete(memories).where(and(eq(memories.agentId, agentId), eq(memories.endUserId, endUserId)))
+    await lockMemoryRevision(tx, orgId, endUserId)
+    // Advance even when empty. Older jobs from any agent must stay invalid.
+    await bumpMemoryRevision(tx, orgId, endUserId)
+    const deleted = await tx
+      .delete(memories)
+      .where(customerFacts(orgId, endUserId))
       .returning({ id: memories.id })
     return deleted.length
   })
 }
 
-/**
- * Top long-term memories to inject for THIS end user of an agent: facts learned
- * from this same user, plus agent-wide facts (endUserId IS NULL). Facts about a
- * different end user are never recalled — that would leak one user's data into
- * another user's prompt. Scoping is by (agentId, endUserId), not agentId alone.
- */
+export async function forgetUserMemories(agentId: string, endUserId: string): Promise<number> {
+  return forgetCustomerMemories({ orgId: await agentOrganization(agentId), endUserId })
+}
+
+// Exact scoring on a bounded customer set avoids losing matches when other
+// organizations dominate the global ANN index. Without a query vector, recent
+// personal facts still provide context for follow-ups routed to a tool.
 export async function recallMemories(
   agentId: string,
   endUserId: string,
-  queryEmbedding: number[],
+  queryEmbedding?: number[],
   k = RECALL_K,
 ): Promise<string[]> {
-  // Order by raw cosine distance ascending so the HNSW index is actually used
-  // (see retrieve.ts for why the `1 - distance DESC` form defeats it).
-  const distance = cosineDistance(memories.embedding, queryEmbedding)
+  const orgId = await agentOrganization(agentId)
+  const rank = queryEmbedding
+    ? sql`(${cosineDistance(memories.embedding, queryEmbedding)}) + 0`
+    : desc(factTime)
   const rows = await db
     .select({ fact: memories.fact })
     .from(memories)
-    .where(and(eq(memories.agentId, agentId), or(eq(memories.endUserId, endUserId), isNull(memories.endUserId))))
-    .orderBy(distance)
+    .where(queryEmbedding ? accessibleFacts(orgId, agentId, endUserId) : customerFacts(orgId, endUserId))
+    .orderBy(rank, sql`${memories.endUserId} IS NULL`, desc(factTime), desc(memories.id))
     .limit(k)
   return rows.map((r) => r.fact)
 }
@@ -239,12 +341,25 @@ type MemorySource = { id: string; createdAt: string }
 
 /** Retain PostgreSQL microseconds. A JS Date loses ordering within a millisecond. */
 async function readMemorySource(agentId: string, endUserId: string, sourceTurnId: string) {
-  const [source] = await db.select({
-    id: messages.id, createdAt: sql<string>`${messages.createdAt}::text`,
-    content: messages.content, extracted: messages.memoryExtracted,
-  }).from(messages).innerJoin(conversations, eq(messages.conversationId, conversations.id))
-    .where(and(eq(messages.id, sourceTurnId), eq(messages.role, 'user'), eq(messages.completed, true),
-      eq(conversations.agentId, agentId), eq(conversations.endUserId, endUserId), eq(conversations.visibility, 'private')))
+  const [source] = await db
+    .select({
+      id: messages.id,
+      createdAt: sql<string>`${messages.createdAt}::text`,
+      content: messages.content,
+      extracted: messages.memoryExtracted,
+    })
+    .from(messages)
+    .innerJoin(conversations, eq(messages.conversationId, conversations.id))
+    .where(
+      and(
+        eq(messages.id, sourceTurnId),
+        eq(messages.role, 'user'),
+        eq(messages.completed, true),
+        eq(conversations.agentId, agentId),
+        eq(conversations.endUserId, endUserId),
+        eq(conversations.visibility, 'private'),
+      ),
+    )
   if (!source) throw new Error('Memory source turn not found in this user scope')
   return source
 }
@@ -261,41 +376,59 @@ export async function extractAndStoreMemories(opts: {
   sourceTurnId?: string
   onUsage?: (usage: Usage) => void
 }): Promise<Usage> {
-  const revision = opts.expectedRevision ?? await getMemoryRevision(opts.agentId, opts.endUserId)
-  if (revision !== await getMemoryRevision(opts.agentId, opts.endUserId)) return { inputTokens: 0, outputTokens: 0 }
-  const source = opts.sourceTurnId ? await readMemorySource(opts.agentId, opts.endUserId, opts.sourceTurnId) : undefined
+  const orgId = await agentOrganization(opts.agentId)
+  const revision = await getCustomerRevision(orgId, opts.endUserId)
+  if (opts.expectedRevision !== undefined && opts.expectedRevision !== revision)
+    return { inputTokens: 0, outputTokens: 0 }
+  const source = opts.sourceTurnId
+    ? await readMemorySource(opts.agentId, opts.endUserId, opts.sourceTurnId)
+    : undefined
   if (source?.extracted) return { inputTokens: 0, outputTokens: 0 }
   const res = await complete({
     config: opts.llm,
     system: MEMORY_EXTRACT_SYSTEM,
-    messages: [{ role: 'user', content: memoryExtractUser(source?.content ?? opts.userMessage, opts.assistantMessage) }],
+    messages: [
+      { role: 'user', content: memoryExtractUser(source?.content ?? opts.userMessage, opts.assistantMessage) },
+    ],
     maxTokens: 300,
   })
 
   // Failed parses and embedding failures also consume provider tokens.
   const usage = { inputTokens: res.inputTokens, outputTokens: res.outputTokens }
   opts.onUsage?.(usage)
-  if (res.finishReason !== 'stop' || res.toolCalls?.length) throw new Error('Incomplete memory extraction response')
+  if (res.finishReason !== 'stop' || res.toolCalls?.length)
+    throw new Error('Incomplete memory extraction response')
   const facts = parseFacts(res.text)
   const vectors = facts.length ? await embed(facts, 'document') : []
   await db.transaction(async (tx) => {
-    if (await lockMemoryRevision(tx, opts.agentId, opts.endUserId) !== revision) return
+    if ((await lockMemoryRevision(tx, orgId, opts.endUserId)) !== revision) return
     if (source) {
-      const claimed = await tx.update(messages).set({ memoryExtracted: true })
-        .where(and(eq(messages.id, source.id), eq(messages.memoryExtracted, false))).returning({ id: messages.id })
+      const claimed = await tx
+        .update(messages)
+        .set({ memoryExtracted: true })
+        .where(and(eq(messages.id, source.id), eq(messages.memoryExtracted, false)))
+        .returning({ id: messages.id })
       if (!claimed.length) return
     }
     for (let i = 0; i < facts.length; i++) {
-      await upsertMemory(tx, opts.agentId, opts.endUserId, facts[i]!, vectors[i]!, source)
+      await upsertMemory(tx, orgId, opts.agentId, opts.endUserId, facts[i]!, vectors[i]!, source)
     }
-    if (facts.length) await pruneWithin(tx, opts.agentId, opts.endUserId)
+    if (facts.length) await pruneWithin(tx, orgId, opts.endUserId)
   })
   return usage
 }
 
 const factTime = sql`coalesce(${memories.sourceCreatedAt}, ${memories.updatedAt})`
 
-async function upsertMemory(tx: MemoryTransaction, agentId: string, endUserId: string, fact: string, embedding: number[], source?: MemorySource): Promise<void> {
+async function upsertMemory(
+  tx: MemoryTransaction,
+  orgId: string,
+  agentId: string,
+  endUserId: string,
+  fact: string,
+  embedding: number[],
+  source?: MemorySource,
+): Promise<void> {
   const distance = cosineDistance(memories.embedding, embedding)
   const similarity = sql<number>`1 - (${distance})`
   // Deduplicate only against THIS user's own facts. Scoping by agent alone would
@@ -304,45 +437,58 @@ async function upsertMemory(tx: MemoryTransaction, agentId: string, endUserId: s
   const [nearest] = await tx
     .select({ id: memories.id, similarity })
     .from(memories)
-    .where(and(eq(memories.agentId, agentId), eq(memories.endUserId, endUserId)))
+    .where(customerFacts(orgId, endUserId))
     // Exact search over one user's bounded set. A filtered approximate search
     // can miss the matching fact and bypass its ordering check by inserting.
-    .orderBy(sql`(${distance}) + 0`, memories.id)
+    .orderBy(sql`(${distance}) + 0`, desc(factTime), desc(memories.id))
     .limit(1)
 
   const provenance = source ? { sourceCreatedAt: source.createdAt, sourceMessageId: source.id } : explicitEdit
   if (nearest && nearest.similarity >= DEDUP_SIMILARITY) {
     // Compare the user's original turn, not worker completion time. A stale
     // match is skipped without suppressing unrelated facts in the same turn.
-    const newer = source ? sql`(${factTime}, ${memories.sourceMessageId}) < (${source.createdAt}::timestamptz, ${source.id}::uuid)` : undefined
-    await tx.update(memories).set({ fact, embedding, updatedAt: sql`now()`, ...provenance })
+    const newer = source
+      ? sql`(${factTime}, ${memories.sourceMessageId}) < (${source.createdAt}::timestamptz, ${source.id}::uuid)`
+      : undefined
+    await tx
+      .update(memories)
+      .set({ fact, embedding, updatedAt: sql`now()`, ...provenance })
       .where(and(eq(memories.id, nearest.id), newer))
     return
   }
-  await tx.insert(memories).values({ agentId, endUserId, fact, embedding, ...provenance })
+  await tx.insert(endUsers).values({ orgId, id: endUserId }).onConflictDoNothing()
+  await tx.insert(memories).values({ orgId, agentId, endUserId, fact, embedding, ...provenance })
 }
 
 /** Bound memory growth: keep only the most-recently-updated facts per user. */
 export async function pruneMemories(agentId: string, endUserId: string): Promise<void> {
+  const orgId = await agentOrganization(agentId)
   await db.transaction(async (tx) => {
-    await lockMemoryRevision(tx, agentId, endUserId)
-    await pruneWithin(tx, agentId, endUserId)
+    await lockMemoryRevision(tx, orgId, endUserId)
+    await pruneWithin(tx, orgId, endUserId)
   })
 }
-async function pruneWithin(tx: MemoryTransaction, agentId: string, endUserId: string): Promise<void> {
-  const keep = tx.select({ id: memories.id }).from(memories)
-    .where(and(eq(memories.agentId, agentId), eq(memories.endUserId, endUserId)))
-    .orderBy(desc(factTime), desc(memories.sourceMessageId), desc(memories.id)).limit(env.MEMORY_MAX_PER_USER)
-  await tx.delete(memories).where(and(eq(memories.agentId, agentId), eq(memories.endUserId, endUserId), notInArray(memories.id, keep)))
+async function pruneWithin(tx: MemoryTransaction, orgId: string, endUserId: string): Promise<void> {
+  const keep = tx
+    .select({ id: memories.id })
+    .from(memories)
+    .where(customerFacts(orgId, endUserId))
+    .orderBy(desc(factTime), desc(memories.sourceMessageId), desc(memories.id))
+    .limit(env.MEMORY_MAX_PER_USER)
+  await tx.delete(memories).where(and(customerFacts(orgId, endUserId), notInArray(memories.id, keep)))
 }
 
 function parseFacts(text: string): string[] {
   // Only a valid empty array means there is nothing to remember. Never put
   // provider output (which may contain private facts) in the error.
   let value: unknown
-  try { value = JSON.parse(text) } catch { throw new Error('Invalid memory extraction JSON') }
-  if (!Array.isArray(value) || !value.every(fact => typeof fact === 'string' && fact.trim().length > 0)) {
+  try {
+    value = JSON.parse(text)
+  } catch {
+    throw new Error('Invalid memory extraction JSON')
+  }
+  if (!Array.isArray(value) || !value.every((fact) => typeof fact === 'string' && fact.trim().length > 0)) {
     throw new Error('Invalid memory extraction facts')
   }
-  return value.map(fact => fact.trim())
+  return value.map((fact) => fact.trim())
 }

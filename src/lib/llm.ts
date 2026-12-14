@@ -5,8 +5,8 @@ import { env } from '../env'
 import { guardedFetch } from './guarded-fetch'
 
 // Cache key that doesn't retain the raw credential as a plaintext map key.
-const cacheKey = (cfg: { baseURL?: string; apiKey: string }) =>
-  createHash('sha256').update(`${cfg.baseURL ?? ''}|${cfg.apiKey}`).digest('hex')
+const cacheKey = (cfg: { baseURL?: string; apiKey: string; guardEgress?: boolean }) =>
+  createHash('sha256').update(JSON.stringify([cfg.baseURL ?? '', cfg.apiKey, !!cfg.guardEgress])).digest('hex')
 
 type CachedClient<T> = { client: T; touchedAt: number }
 

@@ -2,16 +2,17 @@
 
 import { revalidatePath } from 'next/cache'
 import { requireDashboardSession } from '../lib/auth'
-import { createEvaluationSet, runEvaluationSet, RiwaqApiError, type EvaluationCase } from '../lib/riwaq'
+import { matchesWorkspace, createEvaluationSet, runEvaluationSet, RiwaqApiError, type EvaluationCase } from '../lib/riwaq'
 
 function validId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
 }
 
 export async function createEvaluationSetAction(
-  agentId: string, name: string, cases: EvaluationCase[], confirmApproved: boolean,
+  workspaceId: string, agentId: string, name: string, cases: EvaluationCase[], confirmApproved: boolean,
 ): Promise<{ id: string } | { error: string }> {
   await requireDashboardSession()
+  if (!await matchesWorkspace(workspaceId)) return { error: 'Workspace changed. Reopen the intended organization.' }
   if (!validId(agentId)) return { error: 'Select an agent.' }
   if (confirmApproved !== true) return { error: 'Confirm that every example is approved for evaluation.' }
   if (typeof name !== 'string' || !name.trim() || name.length > 120) return { error: 'Enter a set name up to 120 characters long.' }
@@ -33,9 +34,10 @@ export async function createEvaluationSetAction(
 }
 
 export async function runEvaluationAction(
-  agentId: string, setId: string, confirmUsage: boolean,
+  workspaceId: string, agentId: string, setId: string, confirmUsage: boolean,
 ): Promise<{ status: 'completed' | 'failed' | 'partial' } | { error: string }> {
   await requireDashboardSession()
+  if (!await matchesWorkspace(workspaceId)) return { error: 'Workspace changed. Reopen the intended organization.' }
   if (!validId(agentId) || !validId(setId)) return { error: 'Select an agent and evaluation set.' }
   if (confirmUsage !== true) return { error: 'Confirm model usage for this run.' }
   try {

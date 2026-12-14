@@ -1,6 +1,6 @@
 import { and, count, eq, ne, sql } from 'drizzle-orm'
 import { db } from '../db/client'
-import { chunks, documents, knowledgeBases, organizations, organizationUsage } from '../db/schema'
+import { agents, chunks, documents, knowledgeBases, organizations, organizationUsage } from '../db/schema'
 import { env } from '../env'
 
 export class QuotaExceededError extends Error { readonly status = 429 }
@@ -87,15 +87,23 @@ export async function assertStorageQuota(orgId: string, incomingChars: number, e
 }
 
 export async function getUsageSnapshot(orgId: string) {
-  const [[usage], [docCount], [stored], [indexed]] = await Promise.all([
+  const [[usage], [docCount], [stored], [indexed], [agentCount], [kbCounts]] = await Promise.all([
     db.select().from(organizationUsage).where(eq(organizationUsage.orgId, orgId)).limit(1),
     db.select({ value: count() }).from(documents).innerJoin(knowledgeBases, eq(documents.knowledgeBaseId, knowledgeBases.id)).where(eq(knowledgeBases.orgId, orgId)),
     db.select({ value: reservedChars() }).from(documents).innerJoin(knowledgeBases, eq(documents.knowledgeBaseId, knowledgeBases.id)).where(eq(knowledgeBases.orgId, orgId)),
     db.select({ value: indexedChars() }).from(chunks).innerJoin(knowledgeBases, eq(chunks.knowledgeBaseId, knowledgeBases.id)).where(eq(knowledgeBases.orgId, orgId)),
+    db.select({ value: count() }).from(agents).where(eq(agents.orgId, orgId)),
+    db.select({
+      total: count(),
+      shared: sql<number>`count(*) FILTER (WHERE ${knowledgeBases.endUserId} IS NULL AND NOT ${knowledgeBases.isDefault})::int`,
+    }).from(knowledgeBases).where(eq(knowledgeBases.orgId, orgId)),
   ])
   return {
     usage: {
       chatRequests: usage?.chatRequests ?? 0,
+      agents: agentCount?.value ?? 0,
+      knowledgeBases: kbCounts?.total ?? 0,
+      sharedKnowledgeBases: kbCounts?.shared ?? 0,
       inputTokens: usage?.inputTokens ?? 0,
       outputTokens: usage?.outputTokens ?? 0,
       estimatedCostMicros: usage?.estimatedCostMicros ?? 0,

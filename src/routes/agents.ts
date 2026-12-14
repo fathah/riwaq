@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { and, desc, eq, isNull, or } from 'drizzle-orm'
+import { and, desc, eq, isNull, or, sql } from 'drizzle-orm'
 import { db } from '../db/client'
 import { agents, agentKnowledgeBases, knowledgeBases } from '../db/schema'
 import { orgAuth } from '../middleware/auth'
@@ -34,12 +34,16 @@ const updateSchema = z.object({
 // List the current organization's agents for first-party management surfaces.
 agentsRoute.get('/agents', async (c) => {
   const orgId = c.get('orgId')
+  const search = c.req.query('search')?.trim()
+  if (search && (search.length > 200 || search.includes('\0'))) return c.json({error: 'Invalid agent search'}, 400)
   const { limit, offset } = pageParams((name) => c.req.query(name))
   const rows = await db
     .select()
     .from(agents)
-    .where(eq(agents.orgId, orgId))
-    .orderBy(desc(agents.createdAt))
+    .where(and(eq(agents.orgId, orgId), search
+      ? sql`(strpos(lower(${agents.name}), lower(${search})) > 0 OR ${agents.id}::text = lower(${search}))`
+      : undefined))
+    .orderBy(desc(agents.createdAt), desc(agents.id))
     .limit(limit)
     .offset(offset)
   return c.json(rows)

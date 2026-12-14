@@ -19,7 +19,7 @@ import { budgetHistory } from '../src/services/chat'
 import { startTelegramPolling, stopTelegramPolling } from '../src/services/telegram-polling'
 import { createMemory } from '../src/services/memory'
 import { hasPrivateReminderDestination } from '../src/services/reminders'
-import { ensureEndUser } from '../src/services/users'
+import { connectEndUser } from '../src/services/users'
 import { env } from '../src/env'
 
 async function api(method: string, path: string, key?: string, body?: unknown, headers: Record<string, string> = {}) {
@@ -222,7 +222,7 @@ describe('Telegram channel management', () => {
 
   it('delivers group answers without the sender’s private memory or personal tools', async () => {
     const [agent] = await db.select().from(agents).where(eq(agents.id, agentId))
-    await ensureEndUser(agent!.orgId, 'telegram:88')
+    await connectEndUser({ orgId: agent!.orgId, userId: 'telegram:88', provider: 'telegram', externalUserId: '88' })
     await db.update(endUsers).set({ timezone: 'Asia/Dubai' }).where(eq(endUsers.orgId, agent!.orgId))
     await createMemory({ agentId, endUserId: 'telegram:88', fact: 'Private-only secret: customer account balance is 12345' })
     // Legacy group context must not be resumed after the new privacy boundary.

@@ -1,49 +1,21 @@
 # Riwaq — AI Agent Infrastructure · Build Plan
 
-A multi-tenant backend that hosts **unlimited independent agents**. A business creates
-agents, gives each one knowledge, and end-users chat with them. Each agent answers from
-its knowledge, remembers its own context, learns from its own conversations, and tracks
-what gets asked most — all isolated per agent. Agents owned by the same organization can
-**optionally share a knowledge base** for common information.
+Riwaq is a self-hosted, API-first agent manager with an operator dashboard.
+Each business has its own organization. The current access model and upgrade
+steps are documented in [Organizations, agents and customers](docs/organization-customers.md).
+Use `GET /openapi.json` for the current HTTP contract.
 
-**Principles:** Docker-first (everything runs via `docker compose up`), API-first
-(no UI; REST is the contract), boring stack (one Postgres for vectors + relational),
-**isolation by default, sharing by opt-in**.
+## 1. Tenancy and isolation
 
----
-
-## 1. Tenancy & isolation model
-
-This is the core idea, so it comes first.
-
-```
-organization (owner)
- ├── agent A ──── private KB A ─┐
- │                              ├──▶ retrieval sees: private KB + linked shared KBs
- │            ┌── shared KB X ──┘
- ├── agent B ─┤   (linked to A and B)
- │            └── private KB B
- └── agent C ──── private KB C
-```
-
-- **Organization** — the tenant boundary. Owns agents and knowledge bases. "People
-  running multiple agents" = one org with many agents.
-- **Agent** — independent unit. Its own memory, conversations, topics/analytics.
-  Belongs to exactly one org.
-- **Knowledge base (KB)** — a first-class, reusable container of documents/chunks,
-  owned by an org. Two roles:
-  - **Private KB** — auto-created with each agent, linked only to that agent. This is
-    where `POST /agents/:id/documents` lands by default.
-  - **Shared KB** — created at the org level, linked to many agents via a junction.
-    For info common across an org's agents (policies, product facts, brand voice).
-- **Linking** — agents ↔ KBs is **many-to-many**. An agent's retrievable knowledge =
-  *its private KB + every shared KB linked to it*.
-
-**What is isolated (never crosses agents):** memory, conversations, messages, topics,
-question logs, feedback. **What can be shared (opt-in, within an org):** knowledge bases.
-
-> Shared *memory* across agents is intentionally **out of scope for v1** — memory stays
-> per-agent (optionally per-end-user). See section 11.
+- **Organization** owns agents, shared knowledge, customer records and channel
+  links. The authenticated credential determines which organization is active.
+- **Agent** keeps its own instructions, playbook, conversation threads, topic
+  analytics and action permissions. It can retrieve the organization's shared
+  policies automatically. Legacy knowledge links are metadata only.
+- **Customer** has one stable ID within the organization. Verified Telegram,
+  WhatsApp and API identities can point at the same record. Personal facts and
+  files follow the customer across private chats with the organization's agents.
+  Group chats exclude personal context.
 
 ---
 
@@ -66,7 +38,7 @@ extract memory, classify topic, update counters) runs *after* the response is se
 |---|-----------|----------------|
 | 1 | **Input** | REST: `{ agentId, conversationId?, endUserId, message }` |
 | 2 | **Knowledge Base (RAG)** | Ingest into a KB (parse → chunk → embed → store); search across the agent's full KB set (private + shared) by cosine, top-k |
-| 3 | **Memory** | Short-term = last N turns; long-term = durable facts (text + embedding). **Per-agent, isolated.** |
+| 3 | **Memory** | Thread history stays with the agent. Personal facts follow the organization customer. |
 | 4 | **LLM** | Prompt = system + long-term memory + retrieved chunks + recent history + user message → Claude |
 | 5 | **Output** | `{ answer, citations[], conversationId }` (citations name the source KB + document) |
 | 6 | **Learning loop** | Persist messages + used chunks; extract memory; classify topic + counters; feedback / KB-gap flags |
@@ -152,7 +124,7 @@ riwaq/
     │   ├── llm-config.ts       # resolve agent → org → .env LLM config
     │   ├── ingest.ts           # parse → chunk → embed → store (into a KB)
     │   ├── retrieve.ts         # resolve agent's KB set → HNSW top-k across them
-    │   ├── memory.ts           # recall + extraction/upsert (per-agent)
+    │   ├── memory.ts           # organization customer recall and extraction
     │   ├── topics.ts           # classify → nearest centroid (running mean) / new cluster
     │   ├── learn.ts            # async loop: memory + topics + gap signal + reminder extract
     │   ├── learning.ts         # self-learning: endorse → cluster → promote → report
@@ -175,16 +147,16 @@ riwaq/
 | GET | `/organizations/me` | org + LLM config (key masked) |
 | PUT | `/organizations/llm` | `{ provider?, baseUrl?, apiKey?, model? }` (null clears → .env) |
 | POST | `/agents` | `{ name, systemPrompt?, provider?, model? }` → auto-creates a private KB |
-| GET | `/agents/:id` | agent + linked KBs + `effectiveLlm` |
+| GET | `/agents/:id` | agent + private and shared KBs + `effectiveLlm` |
 
 **Knowledge bases (first-class, shareable)**
 | Method | Path | Body / Notes |
 |--------|------|--------------|
-| POST | `/organizations/:orgId/knowledge-bases` | `{ name }` → shared KB |
-| GET | `/organizations/:orgId/knowledge-bases` | list org KBs |
-| POST | `/agents/:id/knowledge-bases` | `{ knowledgeBaseId }` → link shared KB to agent |
+| POST | `/knowledge-bases` | `{ name }` → shared KB |
+| GET | `/knowledge-bases` | list org KBs |
+| POST | `/agents/:id/knowledge-bases` | record legacy association metadata |
 | GET | `/agents/:id/knowledge-bases` | KBs this agent can read (private + shared) |
-| DELETE | `/agents/:id/knowledge-bases/:kbId` | unlink (never unlinks/deletes the private KB this way) |
+| DELETE | `/agents/:id/knowledge-bases/:kbId` | remove legacy metadata without revoking shared access |
 
 **Documents (live in a KB)**
 | Method | Path | Body / Notes |
@@ -259,7 +231,7 @@ topic learning all run identically.
 - **History is client-owned:** the request's `messages` array is the turn history
   (OpenAI contract). The last `user` message is the RAG query; earlier user/assistant
   messages become history. Each call still persists to a conversation + runs the
-  async learning loop, so memory/topics accumulate per agent + `user`.
+  async learning loop. Topics stay with the agent. Customer facts follow the authenticated person.
 - **Client `system` messages are ignored** — the agent's own system prompt and the
   grounding rule stay authoritative (prevents callers from overriding safety).
 - **Streaming:** `stream:true` emits standard `chat.completion.chunk` frames ending
@@ -289,7 +261,7 @@ agents                id, org_id→, name, system_prompt,
                       provider, model,   -- nullable per-agent overrides (null → inherit org/.env)
                       created_at
 
-knowledge_bases       id, org_id→, agent_id→(private owner), name, is_default(bool), created_at
+knowledge_bases       id, org_id→, agent_id→(nullable), end_user_id(nullable), name, is_default(bool), created_at
                       -- is_default = the private KB auto-made for one agent
 
 agent_knowledge_bases agent_id→, knowledge_base_id→        -- M:N link (PK = both)
@@ -304,7 +276,7 @@ chunks                id, document_id→, knowledge_base_id→, content,
 conversations         id, agent_id→, end_user_id, summary, created_at
 messages              id, conversation_id→, role(user|assistant), content,
                       used_chunk_ids uuid[], feedback(null|up|down), tokens, created_at
-memories              id, agent_id→, end_user_id(nullable), fact,
+memories              id, org_id→, agent_id→(nullable), end_user_id(nullable), fact,
                       embedding vector(EMBEDDING_DIM), updated_at
 topics                id, agent_id→, label, centroid vector(EMBEDDING_DIM), count, last_seen
 question_logs         id, agent_id→, message_id→(unique), topic_id→,
@@ -312,10 +284,10 @@ question_logs         id, agent_id→, message_id→(unique), topic_id→,
 ```
 
 **Key relationships**
-- `chunks` belong to a **KB**; an agent reaches them only via `agent_knowledge_bases`.
+- Chunks belong to a collection. Retrieval checks organization, agent and customer ownership.
 - Agent creation flow: insert agent → insert `knowledge_bases (is_default=true)` →
   insert `agent_knowledge_bases` link. So every agent always has ≥1 KB.
-- Memory/conversations/topics carry `agent_id` directly → hard per-agent isolation.
+- Personal memory belongs to `(org_id, end_user_id)`. Conversations and topics retain their agent.
 
 **Indexes:** HNSW cosine on `chunks.embedding`, `memories.embedding`, `topics.centroid`.
 Btree on all FKs and on `agent_knowledge_bases(agent_id)`. Migration must
@@ -326,14 +298,12 @@ Btree on all FKs and on `agent_knowledge_bases(agent_id)`. Migration must
 ## 7. Chat flow (detailed)
 
 1. Resolve or create the conversation (`conversationId` optional).
-2. Embed the user message (Voyage).
-3. **Resolve KB set:** `SELECT knowledge_base_id FROM agent_knowledge_bases WHERE agent_id = $1`.
-4. **KB search:** top-k chunks `WHERE knowledge_base_id = ANY(kbSet)` by cosine similarity.
-5. **Memory recall:** last N messages (this conversation) + top long-term memories
-   (`WHERE agent_id = $1`, vector search).
-6. **Compose prompt:** system + long-term memory + chunks + history + message.
-   Rule baked in: *"Answer only from the provided context; if unknown, say so."*
-7. Call Claude → answer (stream if `?stream=1`).
+2. Route the turn and embed the query when required.
+3. Resolve the shared, agent and eligible private customer collections.
+4. Retrieve relevant chunks within that scope.
+5. Combine the current conversation with recent or relevant facts for private turns.
+6. Compose the prompt with instructions, permitted context and the message.
+7. Call the configured model provider for the answer (stream if `?stream=1`).
 8. Persist user + assistant messages (+ `used_chunk_ids`). Return response with
    citations (each citation resolves chunk → document → KB name, so the user sees
    whether an answer came from private or shared knowledge).
@@ -344,8 +314,8 @@ Btree on all FKs and on `agent_knowledge_bases(agent_id)`. Migration must
 
 ## 8. "Keeps learning" — concretely
 
-- **Memory (per-agent):** after each turn, one cheap Haiku call extracts durable facts
-  → upsert into `memories` (scoped to `agent_id`) → injected into that agent's future prompts.
+- **Customer memory** uses the configured provider to extract durable facts
+  from eligible private turns for future chats within this business.
 - **Question trends (per-agent):** every user message is embedded and assigned to a
   topic cluster; new clusters auto-form. Counts + recency power **top-questions** with
   zero manual tagging.
@@ -382,10 +352,10 @@ Btree on all FKs and on `agent_knowledge_bases(agent_id)`. Migration must
 - [x] **M2 — Ingestion.** Upload into a KB → parse → chunk → embed → store; status
       lifecycle; list/delete; agent convenience route → private KB.
 - [x] **M3 — Retrieval.** Resolve agent KB set → top-k across private + shared, tested
-      in isolation (seed two KBs, assert an agent only sees its linked set).
+      in isolation across organization, agent and customer scopes.
 - [x] **M4 — Chat.** Retrieve + history → Claude → answer + citations (with KB/source);
       persist messages; optional SSE stream.
-- [x] **M5 — Long-term memory.** Per-agent extraction + upsert; recall + injection.
+- [x] **M5 — Long-term memory.** Customer facts across agents, with agent-wide notes kept separate.
 - [x] **M6 — Analytics.** Per-agent topic clustering + `top-questions`.
 - [x] **M7 — Feedback.** `feedback` endpoint + KB-gap flagging.
 
@@ -397,7 +367,6 @@ Ship M0–M4 as the usable core; M5–M7 are the "learning" layer.
 
 - Organization API keys and signed end-user identity are implemented. Future identity
   work may add OIDC/JWKS as an alternative to the current shared HMAC trust boundary.
-- **Shared memory across agents** — out of scope; memory is per-agent by design.
 - KB-level access control (read-only vs writable shared KBs).
 - Queue dashboards, load/failure drills, and separate worker deployment at larger scale.
 - Connection-pinned SSRF enforcement and infrastructure egress policy. Production

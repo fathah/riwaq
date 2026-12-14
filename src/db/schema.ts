@@ -103,9 +103,9 @@ export const knowledgeBases = pgTable('knowledge_bases', {
   name: text('name').notNull(),
   // true = the private KB auto-created for a single agent.
   isDefault: boolean('is_default').notNull().default(false),
-  // Owner of an agent or customer KB (null only for org-wide shared knowledge).
+  // Required owner of an agent KB, optional origin of a customer collection.
   agentId: uuid('agent_id').references(() => agents.id, { onDelete: 'cascade' }),
-  // A customer KB is bound to both its owning agent and canonical org customer.
+  // Customer collections follow the canonical organization customer.
   endUserId: text('end_user_id'),
   createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),
 })
@@ -256,6 +256,7 @@ export const channelEvents = pgTable(
       .notNull()
       .references(() => agentChannels.id, { onDelete: 'cascade' }),
     providerEventId: text('provider_event_id').notNull(),
+    senderIdentityId: uuid('sender_identity_id'),
     payload: jsonb('payload').notNull(),
     status: text('status').notNull().default('pending'), // pending | processing | responding | processed | error
     responseText: text('response_text'),
@@ -272,16 +273,19 @@ export const channelEvents = pgTable(
 
 export const memories = pgTable('memories', {
   id: uuid('id').primaryKey().defaultRandom(),
-  agentId: uuid('agent_id')
-    .notNull()
-    .references(() => agents.id, { onDelete: 'cascade' }),
+  orgId: uuid('org_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
+  agentId: uuid('agent_id').references(() => agents.id, { onDelete: 'cascade' }),
   endUserId: text('end_user_id'), // nullable: agent-wide vs per-end-user fact
   fact: text('fact').notNull(),
   embedding: vector('embedding', { dimensions: EMBEDDING_DIM }).notNull(),
   sourceCreatedAt: timestamp('source_created_at', { withTimezone: true, mode: 'string' }),
   sourceMessageId: uuid('source_message_id'),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [index('idx_memories_agent_user').on(t.agentId, t.endUserId)])
+}, (t) => [
+  index('idx_memories_agent_user').on(t.agentId, t.endUserId),
+  foreignKey({ columns: [t.orgId, t.endUserId], foreignColumns: [endUsers.orgId, endUsers.id] }).onDelete('cascade'),
+  foreignKey({ columns: [t.agentId, t.orgId], foreignColumns: [agents.id, agents.orgId] }).onDelete('cascade'),
+])
 
 export const topics = pgTable('topics', {
   id: uuid('id').primaryKey().defaultRandom(),
@@ -354,12 +358,12 @@ export const learnedAnswerVotes = pgTable(
 
 // User-scoped memory mutations invalidate older queued and in-flight extraction.
 // This tombstone survives forgetting every fact so stale jobs cannot restore it.
-export const memoryState = pgTable('memory_state', {
-  agentId: uuid('agent_id').notNull().references(() => agents.id, { onDelete: 'cascade' }),
+export const memoryState = pgTable('customer_memory_state', {
+  orgId: uuid('org_id').notNull().references(() => organizations.id, { onDelete: 'cascade' }),
   endUserId: text('end_user_id').notNull(),
   revision: integer('revision').notNull().default(0),
   updatedAt: timestamp('updated_at', { withTimezone: true }).notNull().defaultNow(),
-}, (t) => [primaryKey({ columns: [t.agentId, t.endUserId] })])
+}, (t) => [primaryKey({ columns: [t.orgId, t.endUserId] })])
 
 // nextFireAt controls retries; scheduledFor identifies the actual occurrence.
 // Claims expire after crashes. Delivery uses an org webhook or private Telegram.

@@ -1,7 +1,10 @@
+import { randomUUID } from 'node:crypto'
 import { and, desc, eq, inArray, isNull, sql } from 'drizzle-orm'
 import { db } from '../db/client'
 import {
   agents,
+  agentChannels,
+  channelEvents,
   conversations,
   endUserIdentities,
   endUsers,
@@ -54,7 +57,7 @@ export async function ensureEndUser(orgId: string, id: string, displayName?: str
   }
 }
 
-export async function listEndUsers(orgId: string, limit: number, offset: number): Promise<PublicEndUser[]> {
+export async function listEndUsers(orgId: string, limit: number, offset: number, search?: string): Promise<PublicEndUser[]> {
   const rows = await db
     .select({
       id: endUsers.id,
@@ -65,15 +68,16 @@ export async function listEndUsers(orgId: string, limit: number, offset: number)
       )`,
       memoryCount: sql<number>`(
         SELECT count(*)::int FROM memories memory
-        JOIN agents agent ON agent.id = memory.agent_id
-        WHERE agent.org_id = "end_users"."org_id" AND memory.end_user_id = "end_users"."id"
+        WHERE memory.org_id = "end_users"."org_id" AND memory.end_user_id = "end_users"."id"
       )`,
       createdAt: endUsers.createdAt,
       updatedAt: endUsers.updatedAt,
     })
     .from(endUsers)
-    .where(eq(endUsers.orgId, orgId))
-    .orderBy(desc(endUsers.updatedAt), endUsers.id)
+    .where(and(eq(endUsers.orgId, orgId), search
+      ? sql`(strpos(lower(${endUsers.id}), lower(${search})) > 0 OR strpos(lower(${endUsers.displayName}), lower(${search})) > 0)`
+      : undefined))
+    .orderBy(...(search ? [desc(eq(endUsers.id, search))] : []), desc(endUsers.updatedAt), endUsers.id)
     .limit(limit)
     .offset(offset)
   return rows.map((row) => ({ ...row, identityCount: Number(row.identityCount), memoryCount: Number(row.memoryCount) }))
@@ -90,8 +94,7 @@ export async function getEndUser(orgId: string, id: string): Promise<PublicEndUs
       )`,
       memoryCount: sql<number>`(
         SELECT count(*)::int FROM memories memory
-        JOIN agents agent ON agent.id = memory.agent_id
-        WHERE agent.org_id = "end_users"."org_id" AND memory.end_user_id = "end_users"."id"
+        WHERE memory.org_id = "end_users"."org_id" AND memory.end_user_id = "end_users"."id"
       )`,
       createdAt: endUsers.createdAt,
       updatedAt: endUsers.updatedAt,
@@ -128,9 +131,9 @@ export async function listUserMemories(orgId: string, endUserId: string, limit: 
       updatedAt: memories.updatedAt,
     })
     .from(memories)
-    .innerJoin(agents, eq(agents.id, memories.agentId))
-    .where(and(eq(agents.orgId, orgId), eq(memories.endUserId, endUserId)))
-    .orderBy(desc(memories.updatedAt))
+    .leftJoin(agents, and(eq(agents.id, memories.agentId), eq(agents.orgId, orgId)))
+    .where(and(eq(memories.orgId, orgId), eq(memories.endUserId, endUserId)))
+    .orderBy(desc(memories.updatedAt), desc(memories.id))
     .limit(limit)
     .offset(offset)
 }
@@ -144,6 +147,24 @@ export async function updateEndUser(orgId: string, id: string, displayName: stri
   return updated.length > 0
 }
 
+type UserTransaction = Parameters<Parameters<typeof db.transaction>[0]>[0]
+type Platform = { orgId: string; provider: string; namespace?: string; externalUserId: string }
+
+function identityScope(input: Platform) {
+  return and(
+    eq(endUserIdentities.orgId, input.orgId),
+    eq(endUserIdentities.provider, input.provider),
+    eq(endUserIdentities.namespace, input.namespace || 'default'),
+    eq(endUserIdentities.externalUserId, input.externalUserId),
+  )
+}
+
+async function lockIdentity(tx: UserTransaction, input: Platform) {
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${
+    `user-identity:${input.orgId}:${input.provider}:${input.namespace || 'default'}:${input.externalUserId}`
+  }))`)
+}
+
 export async function connectEndUser(input: {
   orgId: string
   userId: string
@@ -154,6 +175,8 @@ export async function connectEndUser(input: {
   mergeExisting?: boolean
 }): Promise<{ userId: string; identity: PublicUserIdentity | null; mergedFrom: string | null }> {
   return db.transaction(async (tx) => {
+    if (input.provider && input.externalUserId)
+      await lockIdentity(tx, { ...input, provider: input.provider, externalUserId: input.externalUserId })
     await tx
       .insert(endUsers)
       .values({ orgId: input.orgId, id: input.userId, displayName: input.displayName?.trim() || null })
@@ -169,19 +192,12 @@ export async function connectEndUser(input: {
       return { userId: input.userId, identity: null, mergedFrom: null }
     }
     const namespace = input.namespace || 'default'
-    await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${
-      `user-identity:${input.orgId}:${input.provider}:${namespace}:${input.externalUserId}`
-    }))`)
     const [existing] = await tx
       .select({ id: endUserIdentities.id, endUserId: endUserIdentities.endUserId })
       .from(endUserIdentities)
-      .where(and(
-        eq(endUserIdentities.orgId, input.orgId),
-        eq(endUserIdentities.provider, input.provider),
-        eq(endUserIdentities.namespace, namespace),
-        eq(endUserIdentities.externalUserId, input.externalUserId),
-      ))
+      .where(identityScope({ ...input, provider: input.provider, externalUserId: input.externalUserId }))
       .limit(1)
+      .for('update')
 
     let mergedFrom: string | null = null
     if (existing && existing.endUserId !== input.userId) {
@@ -195,9 +211,18 @@ export async function connectEndUser(input: {
       // Serialize against FK-backed task/action creation while moving ownership.
       // An in-flight API effect or conflicting idempotency key needs operator
       // resolution; deleting either journal could otherwise authorize a replay.
-      await tx.select({ id: endUsers.id }).from(endUsers)
+      const profiles = await tx.select({ id: endUsers.id, displayName: endUsers.displayName, timezone: endUsers.timezone }).from(endUsers)
         .where(and(eq(endUsers.orgId, input.orgId), inArray(endUsers.id, [mergedFrom, input.userId])))
         .orderBy(endUsers.id).for('update')
+      const source = profiles.find(row => row.id === mergedFrom)
+      const target = profiles.find(row => row.id === input.userId)
+      if (!source || !target) throw new UserMergeConflict('Customer changed during merge. Reload both profiles.')
+      // Preserve the canonical profile and fill only missing details from the channel.
+      await tx.update(endUsers).set({
+        displayName: target.displayName ?? source.displayName,
+        timezone: target.timezone ?? source.timezone,
+        updatedAt: new Date(),
+      }).where(and(eq(endUsers.orgId, input.orgId), eq(endUsers.id, input.userId)))
       const actionRows = await tx.select({ owner: apiToolRuns.endUserId, agentId: apiToolRuns.agentId, key: apiToolRuns.key, status: apiToolRuns.status })
         .from(apiToolRuns).where(and(eq(apiToolRuns.orgId, input.orgId), inArray(apiToolRuns.endUserId, [mergedFrom, input.userId])))
         .for('update')
@@ -206,30 +231,21 @@ export async function connectEndUser(input: {
       const targetKeys = new Set(actionRows.filter(row => row.owner === input.userId).map(row => JSON.stringify([row.agentId, row.key])))
       if (actionRows.some(row => row.owner === mergedFrom && targetKeys.has(JSON.stringify([row.agentId, row.key]))))
         throw new UserMergeConflict('Cannot merge customers with conflicting external API idempotency keys; review the action journals first')
-      const orgAgents = await tx.select({ id: agents.id }).from(agents).where(eq(agents.orgId, input.orgId))
-      const agentIds = orgAgents.map((agent) => agent.id)
-      if (agentIds.length > 0) {
-        // Fence queued and in-flight extraction for both identities before moving
-        // their facts. Keep the old tombstone so delayed jobs cannot recreate it.
-        for (const agentId of [...agentIds].sort()) {
-          for (const userId of [mergedFrom, input.userId].sort()) {
-            await tx.execute(sql`
-              INSERT INTO memory_state (agent_id, end_user_id, revision)
-              VALUES (${agentId}, ${userId}, 1)
-              ON CONFLICT (agent_id, end_user_id) DO UPDATE
-              SET revision = memory_state.revision + 1, updated_at = now()
-            `)
-          }
-        }
-        await tx
-          .update(conversations)
-          .set({ endUserId: input.userId })
-          .where(and(eq(conversations.endUserId, mergedFrom), inArray(conversations.agentId, agentIds)))
-        await tx
-          .update(memories)
-          .set({ endUserId: input.userId, updatedAt: new Date() })
-          .where(and(eq(memories.endUserId, mergedFrom), inArray(memories.agentId, agentIds)))
+      // Two customer locks cover every current and future agent. Preserve the
+      // original fact timestamps so a merge cannot reorder older preferences.
+      for (const userId of [mergedFrom, input.userId].sort()) {
+        await tx.execute(sql`
+          INSERT INTO customer_memory_state (org_id, end_user_id, revision)
+          VALUES (${input.orgId}, ${userId}, 1)
+          ON CONFLICT (org_id, end_user_id) DO UPDATE
+          SET revision = customer_memory_state.revision + 1, updated_at = now()
+        `)
       }
+      const orgAgents = tx.select({ id: agents.id }).from(agents).where(eq(agents.orgId, input.orgId))
+      await tx.update(conversations).set({ endUserId: input.userId })
+        .where(and(eq(conversations.endUserId, mergedFrom), inArray(conversations.agentId, orgAgents)))
+      await tx.update(memories).set({ endUserId: input.userId })
+        .where(and(eq(memories.orgId, input.orgId), eq(memories.endUserId, mergedFrom)))
       await tx
         .update(knowledgeBases)
         .set({ endUserId: input.userId })
@@ -305,42 +321,63 @@ export async function connectEndUser(input: {
   })
 }
 
-export async function resolvePlatformUser(input: {
-  orgId: string
-  provider: string
-  namespace?: string
-  externalUserId: string
+type PlatformSender = Platform & {
   fallbackUserId: string
   displayName?: string | null
-}): Promise<string> {
-  const namespace = input.namespace || 'default'
-  const [identity] = await db
-    .select({ endUserId: endUserIdentities.endUserId })
-    .from(endUserIdentities)
-    .where(and(
-      eq(endUserIdentities.orgId, input.orgId),
-      eq(endUserIdentities.provider, input.provider),
-      eq(endUserIdentities.namespace, namespace),
-      eq(endUserIdentities.externalUserId, input.externalUserId),
-    ))
-    .limit(1)
-  if (identity) return identity.endUserId
-  try {
-    const connected = await connectEndUser({
-      orgId: input.orgId,
-      userId: input.fallbackUserId,
-      displayName: input.displayName,
-      provider: input.provider,
-      namespace,
-      externalUserId: input.externalUserId,
-    })
-    return connected.userId
-  } catch (error) {
-    // A manual connect may win the race between the initial read and advisory
-    // lock. That is a valid resolution, not a failed channel event.
-    if (error instanceof UserIdentityConflict) return error.currentUserId
-    throw error
+}
+
+/** Only an explicit platform link proves ownership. A business may already use
+ * the suggested ID for a different person, or have retired it after a merge. */
+export async function resolvePlatformIdentity(tx: UserTransaction, input: PlatformSender) {
+  await lockIdentity(tx, input)
+  const selection = { id: endUserIdentities.id, endUserId: endUserIdentities.endUserId }
+  const [existing] = await tx.select(selection).from(endUserIdentities)
+    .where(identityScope(input)).limit(1).for('share')
+  if (existing) return existing
+
+  const displayName = input.displayName?.trim() || null
+  const inserted = await tx.execute(sql`
+    INSERT INTO end_users (org_id, id, display_name)
+    SELECT ${input.orgId}::uuid, ${input.fallbackUserId}, ${displayName}
+    WHERE NOT EXISTS (SELECT 1 FROM customer_memory_state
+      WHERE org_id = ${input.orgId} AND end_user_id = ${input.fallbackUserId})
+    ON CONFLICT (org_id, id) DO NOTHING RETURNING id`)
+  let endUserId = input.fallbackUserId
+  if (!inserted.length) {
+    endUserId = `${input.provider}:${randomUUID()}`
+    await tx.insert(endUsers).values({ orgId: input.orgId, id: endUserId, displayName })
   }
+  const [created] = await tx.insert(endUserIdentities).values({
+    orgId: input.orgId, provider: input.provider, namespace: input.namespace || 'default',
+    externalUserId: input.externalUserId, endUserId,
+  }).returning(selection)
+  return created!
+}
+
+export async function resolvePlatformUser(input: PlatformSender): Promise<string> {
+  return db.transaction(async tx => (await resolvePlatformIdentity(tx, input)).endUserId)
+}
+
+/** Queue retries follow an explicitly merged identity, but cannot cross an
+ * unlink/relink. Check the provider sender and organization on every send. */
+export async function currentEventOwner(input: Platform & { eventId: string; channelId: string; alternateSenderId?: string }) {
+  const [row] = await db.select({ user: endUserIdentities.endUserId })
+    .from(channelEvents)
+    .innerJoin(agentChannels, eq(agentChannels.id, channelEvents.channelId))
+    .innerJoin(endUserIdentities, and(identityScope(input),
+      sql`(${endUserIdentities.id} = ${channelEvents.senderIdentityId} OR
+        (${channelEvents.senderIdentityId} IS NULL AND ${endUserIdentities.createdAt} <= ${channelEvents.createdAt}))`))
+    .where(and(eq(channelEvents.id, input.eventId), eq(agentChannels.id, input.channelId),
+      input.alternateSenderId ? sql`NOT EXISTS (
+        SELECT 1 FROM end_user_identities other
+        WHERE other.org_id = ${endUserIdentities.orgId} AND other.provider = ${endUserIdentities.provider}
+          AND other.namespace = ${endUserIdentities.namespace}
+          AND other.external_user_id = ${input.alternateSenderId}
+          AND other.end_user_id <> ${endUserIdentities.endUserId}
+      )` : undefined,
+      eq(agentChannels.orgId, input.orgId), eq(agentChannels.provider, input.provider), eq(agentChannels.status, 'active')))
+    .limit(1)
+  return row?.user
 }
 
 export async function disconnectUserIdentity(orgId: string, endUserId: string, identityId: string): Promise<boolean> {

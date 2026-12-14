@@ -1,13 +1,13 @@
 import { beforeAll, afterAll, beforeEach, afterEach, describe, it, expect, vi } from 'vitest'
 import { eq } from 'drizzle-orm'
-const mock = vi.hoisted(() => ({ complete:vi.fn(),embed:vi.fn(),search:vi.fn() }))
-vi.mock('../src/lib/llm',async original => ({...await original<typeof import('../src/lib/llm')>(),complete:mock.complete}))
+const mock = vi.hoisted(() => ({ complete:vi.fn(),streamText:vi.fn(),embed:vi.fn(),search:vi.fn() }))
+vi.mock('../src/lib/llm',async original => ({...await original<typeof import('../src/lib/llm')>(),complete:mock.complete,streamText:mock.streamText}))
 vi.mock('../src/lib/embeddings',()=>({EMBEDDING_DIM:8,embedOne:mock.embed,embed:async(texts:string[])=>texts.map(()=>[1,0,0,0,0,0,0,0])}))
 vi.mock('../src/services/retrieve',async original=>({...await original<typeof import('../src/services/retrieve')>(),searchChunks:mock.search}))
 vi.mock('../src/services/api-tools',async original=>({...await original<typeof import('../src/services/api-tools')>(),apiToolDefinitions:async()=>[],executeApiTool:vi.fn()}))
 const {env}=await import('../src/env')
 const {routeTurn}=await import('../src/services/router')
-const {prepareChatTurn,runPrepared}=await import('../src/services/chat')
+const {prepareChatTurn,runPrepared,streamPrepared}=await import('../src/services/chat')
 const {app}=await import('../src/index')
 const {migrate}=await import('../src/db/migrate')
 const {db,sql}=await import('../src/db/client')
@@ -49,6 +49,55 @@ describe('intent and capability routing',()=>{
    expect(mock.embed).toHaveBeenCalledWith('annual leave policy','query')
    expect(mock.search).toHaveBeenCalledWith(agent.id,expect.any(Array),6,{endUserId:'alice',visibility:'private'})
    expect((await runPrepared(prepared)).usage).toEqual({inputTokens:17,outputTokens:7})
+ })
+ it('can retrieve a policy alongside customer recall without changing the selected route',async()=>{
+   mock.complete.mockResolvedValueOnce(response('{"route":"memory","query":"phone return window","needsKnowledge":true}'))
+   const prepared=await prepareChatTurn({agent,endUserId:'alice',message:'Which phone did I order, and how long can I return it?'})
+   expect(prepared.routing?.route).toBe('memory')
+   expect(mock.embed).toHaveBeenCalledWith('phone return window','query')
+   expect(mock.search).toHaveBeenCalledWith(agent.id,expect.any(Array),6,{endUserId:'alice',visibility:'private'})
+ })
+ it('keeps the full policy question if an action planner only identifies the purchase',async()=>{
+   mock.complete.mockResolvedValueOnce(response('{"route":"action","query":"check order","customerFact":true}'))
+   const message='I ordered a blue phone yesterday. What is the return window for my order?'
+   await prepareChatTurn({agent,endUserId:'alice',message})
+   expect(mock.embed).toHaveBeenCalledWith(message,'query')
+   expect(mock.search).toHaveBeenCalledOnce()
+ })
+ it.each([
+   'My screen is cracked. What is the name of your repair desk?',
+   'Which locker is on my receipt?',
+ ])('checks scoped documents if the planner overlooks part of a recall request: %s',async message=>{
+   mock.complete.mockResolvedValueOnce(response('{"route":"memory","query":"customer phone","needsKnowledge":false}'))
+   await prepareChatTurn({agent,endUserId:'alice',message})
+   expect(mock.embed).toHaveBeenCalledWith(message,'query')
+   expect(mock.search).toHaveBeenCalledWith(agent.id,expect.any(Array),6,{endUserId:'alice',visibility:'private'})
+ })
+ it('queues an explicit fact if the provider acknowledges it without calling the memory tool',async()=>{
+   mock.complete.mockResolvedValueOnce(response('I have noted that.'))
+   const prepared=await prepareChatTurn({agent,endUserId:'alice',message:'Please remember that I prefer deliveries after 6 pm.'})
+   const result=await runPrepared(prepared)
+   const [job]=await sql`SELECT payload FROM learning_jobs WHERE message_id=${result.messageId}`
+   expect(job!.payload.skipMemoryExtraction).toBe(false)
+   expect(result.answer).toContain('could not confirm')
+ })
+ it('never streams a successful deletion when a provider only lists memories',async()=>{
+   const prepared=await prepareChatTurn({agent,endUserId:'alice',message:'Please forget my delivery preference.'})
+   const tokens=async function*(text:string){yield text}
+   mock.streamText.mockReturnValueOnce({
+     tokens:tokens('Deleting it now.'),done:Promise.resolve({...response(''),finishReason:'tool_use',
+       toolCalls:[{id:'list',name:'list_memories',arguments:'{}'}]}),
+   }).mockReturnValueOnce({tokens:tokens('Deleted.'),done:Promise.resolve(response(''))})
+   let output=''
+   for await(const event of streamPrepared(prepared)){
+     if(event.type==='token')output+=event.text
+     if(event.type==='done'){
+       expect(event.result.answer).toBe(output)
+       expect(event.result.actions).toMatchObject([{name:'list_memories',status:'ok'}])
+     }
+   }
+   expect(output).toContain('could not confirm the deletion')
+   expect(output).not.toMatch(/Delet(?:ed|ing)/)
  })
  it('routes personal recall to the current customer memory without a knowledge query',async()=>{
    await createMemory({agentId:agent.id,endUserId:'alice',fact:'Alice prefers quiet rooms'})

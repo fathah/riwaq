@@ -15,7 +15,7 @@ import {
   type TelegramUpdate,
 } from '../lib/telegram'
 import { prepareChatTurn, runPrepared } from './chat'
-import { resolvePlatformUser } from './users'
+import { currentEventOwner, resolvePlatformIdentity } from './users'
 
 export class ChannelError extends Error {
   constructor(message: string, public status = 400) {
@@ -149,7 +149,7 @@ export async function recordTelegramUpdate(
   body: unknown,
 ): Promise<{ eventId: string; shouldEnqueue: boolean }> {
   const [channel] = await db
-    .select({ id: agentChannels.id })
+    .select({ id: agentChannels.id, orgId: agentChannels.orgId })
     .from(agentChannels)
     .where(and(eq(agentChannels.id, channelId), eq(agentChannels.provider, 'telegram'), eq(agentChannels.status, 'active')))
     .limit(1)
@@ -157,16 +157,23 @@ export async function recordTelegramUpdate(
 
   const parsed = telegramUpdateSchema.safeParse(body)
   if (!parsed.success) throw new ChannelError('Invalid Telegram update')
-  const [event] = await db
-    .insert(channelEvents)
-    .values({ channelId, providerEventId: String(parsed.data.update_id), payload: parsed.data })
-    .onConflictDoNothing({ target: [channelEvents.channelId, channelEvents.providerEventId] })
-    .returning({ id: channelEvents.id })
-
-  await db
-    .update(agentChannels)
-    .set({ lastReceivedAt: new Date(), updatedAt: new Date() })
-    .where(eq(agentChannels.id, channelId))
+  const event = await db.transaction(async tx => {
+    const [inserted] = await tx.insert(channelEvents)
+      .values({ channelId, providerEventId: String(parsed.data.update_id), payload: parsed.data })
+      .onConflictDoNothing({ target: [channelEvents.channelId, channelEvents.providerEventId] })
+      .returning({ id: channelEvents.id })
+    const sender = telegramIdentity(parsed.data)
+    if (inserted && sender) {
+      const identity = await resolvePlatformIdentity(tx, {
+        orgId: channel.orgId, provider: 'telegram', externalUserId: sender.externalUserId,
+        fallbackUserId: sender.fallbackEndUserId, displayName: sender.displayName,
+      })
+      await tx.update(channelEvents).set({ senderIdentityId: identity.id }).where(eq(channelEvents.id, inserted.id))
+    }
+    await tx.update(agentChannels).set({ lastReceivedAt: new Date(), updatedAt: new Date() })
+      .where(eq(agentChannels.id, channelId))
+    return inserted
+  })
   if (event) return { eventId: event.id, shouldEnqueue: true }
 
   // If queueing failed after the first insert, a repeated poll must recover the
@@ -190,6 +197,10 @@ export async function conversationForChannel(input: {
   mode?: 'turn' | 'open' | 'reset'
 }): Promise<string> {
   return db.transaction(async (tx) => {
+    const [channel] = await tx.select({ id: agentChannels.id }).from(agentChannels)
+      .where(and(eq(agentChannels.id, input.channelId), eq(agentChannels.agentId, input.agentId)))
+      .limit(1).for('key share')
+    if (!channel) throw new ChannelError('Channel not found for this agent', 404)
     const now = new Date()
     const visibility = input.visibility ?? 'private'
     const mode = input.mode ?? 'turn'
@@ -205,6 +216,7 @@ export async function conversationForChannel(input: {
         conversationId: channelSessions.conversationId,
         turnCount: channelSessions.turnCount,
         updatedAt: channelSessions.updatedAt,
+        agentId: conversations.agentId,
         visibility: conversations.visibility,
         endUserId: conversations.endUserId,
       })
@@ -242,7 +254,7 @@ export async function conversationForChannel(input: {
     // /new rotates only the conversation. The verified private session is also
     // the delivery destination for reminders, even before the next chat turn.
     const idleCutoff = now.getTime() - env.CHANNEL_SESSION_IDLE_MINUTES * 60_000
-    const rotate = mode === 'reset' || existing.visibility !== visibility || existing.endUserId !== input.endUserId
+    const rotate = mode === 'reset' || existing.agentId !== input.agentId || existing.visibility !== visibility || existing.endUserId !== input.endUserId
       || (mode === 'turn' && (existing.turnCount >= env.CHANNEL_SESSION_MAX_TURNS || existing.updatedAt.getTime() <= idleCutoff))
     if (mode === 'open' && !rotate) return existing.conversationId
     const conversationId = rotate ? await createConversation() : existing.conversationId
@@ -261,6 +273,7 @@ function command(text: string): 'start' | 'help' | 'new' | null {
 function telegramIdentity(update: TelegramUpdate) {
   const message = update.message
   if (!message?.from || message.from.is_bot) return null
+  if (message.chat.type === 'private' && message.chat.id !== message.from.id) return null
   return {
     message,
     externalChatId: String(message.chat.id),
@@ -278,7 +291,7 @@ export async function processChannelEvent(eventId: string): Promise<void> {
     .innerJoin(agents, eq(agents.id, agentChannels.agentId))
     .where(eq(channelEvents.id, eventId))
     .limit(1)
-  if (!row || row.event.status === 'processed') return
+  if (!row || row.event.status === 'processed' || row.channel.status !== 'active') return
   if (row.channel.provider === 'whatsapp') {
     const { processWhatsAppEvent } = await import('./whatsapp')
     await processWhatsAppEvent(eventId)
@@ -296,18 +309,15 @@ export async function processChannelEvent(eventId: string): Promise<void> {
       return
     }
 
-    const { message, externalChatId, externalUserId, fallbackEndUserId, displayName } = identity
+    const { message, externalChatId, externalUserId } = identity
     const visibility = message.chat.type === 'private' ? 'private' : 'group'
     // Start a clean group context after introducing the privacy boundary. Old
     // group histories may contain answers generated with private memory access.
     const sessionUserId = visibility === 'group' ? `group:${externalUserId}` : externalUserId
-    const endUserId = await resolvePlatformUser({
-      orgId: row.agent.orgId,
-      provider: 'telegram',
-      externalUserId,
-      fallbackUserId: fallbackEndUserId,
-      displayName,
-    })
+    const owner = () => currentEventOwner({ eventId, channelId: row.channel.id, orgId: row.agent.orgId,
+      provider: 'telegram', externalUserId })
+    const endUserId = await owner()
+    if (!endUserId) return skipUnlinkedEvent(eventId)
     let responseText = row.event.responseText
     if (!responseText) {
       const currentCommand = message.text ? command(message.text) : null
@@ -360,6 +370,7 @@ export async function processChannelEvent(eventId: string): Promise<void> {
       .limit(1)
     const parts = renderTelegramMarkdown(responseText)
     for (let index = fresh?.sentPartCount ?? 0; index < parts.length; index += 1) {
+      if (await owner() !== endUserId) return skipUnlinkedEvent(eventId)
       await sendTelegramMessage(token, {
         chatId: externalChatId,
         text: parts[index]!.html,
@@ -378,6 +389,12 @@ export async function processChannelEvent(eventId: string): Promise<void> {
     ]).catch(() => {})
     throw error
   }
+}
+
+async function skipUnlinkedEvent(eventId: string) {
+  await db.update(channelEvents)
+    .set({ status: 'processed', processedAt: new Date(), lastError: 'Delivery skipped because the original sender link is unavailable.' })
+    .where(eq(channelEvents.id, eventId))
 }
 
 async function markEventProcessed(eventId: string, channelId: string) {

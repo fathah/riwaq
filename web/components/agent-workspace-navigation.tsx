@@ -11,8 +11,18 @@ export function AgentWorkspaceNavigation({ agentId, active }: { agentId: string;
   )
 }
 
-export function WorkspacePagination({ path, page, status, hasMore }: { path: string; page: number; status: string; hasMore: boolean }) {
-  const pageUrl = (next: number) => `${path}?${new URLSearchParams({ page: String(next), status })}`
+type PaginationProps = {
+  path: string
+  page: number
+  hasMore: boolean
+  field?: string
+  status?: string
+  search?: string
+  filters?: Record<string, string>
+}
+
+export function WorkspacePagination({ path, page, status, search, hasMore, field = 'page', filters }: PaginationProps) {
+  const pageUrl = (next: number) => `${path}?${new URLSearchParams({ [field]: String(next), ...filters, ...(status ? { status } : {}), ...(search ? { search } : {}) })}`
   if (page === 1 && !hasMore) return null
   return (
     <nav aria-label="Result pages" className="workspace-pagination">

@@ -1,16 +1,13 @@
 import Link from 'next/link'
 import { notFound } from 'next/navigation'
 import { DeleteKnowledgeDocumentModal } from '../../../../../../components/knowledge-modals'
-import { getKnowledgeBases, getKnowledgeDocument, RiwaqApiError } from '../../../../../../lib/riwaq'
+import { getKnowledgeBase, getKnowledgeDocument, RiwaqApiError } from '../../../../../../lib/riwaq'
 
 export default async function KnowledgeDocumentPage({ params }: { params: Promise<{ knowledgeBaseId: string; documentId: string }> }) {
   const { knowledgeBaseId, documentId } = await params
-  const knowledgeBases = await getKnowledgeBases()
-  const knowledgeBase = knowledgeBases.find((item) => item.id === knowledgeBaseId)
-  if (!knowledgeBase) notFound()
-
-  let detail
+  let detail, knowledgeBase
   try {
+    knowledgeBase = await getKnowledgeBase(knowledgeBaseId)
     detail = await getKnowledgeDocument(knowledgeBaseId, documentId)
   } catch (error) {
     if (error instanceof RiwaqApiError && error.status === 404) notFound()

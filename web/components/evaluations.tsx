@@ -1,5 +1,6 @@
 'use client'
 
+import { useWorkspaceId } from './workspace'
 import { usePathname, useRouter, useSearchParams } from 'next/navigation'
 import { useState, useTransition, type FormEvent } from 'react'
 import toast from 'react-hot-toast'
@@ -68,6 +69,7 @@ function RunHistory({ runs, page }: { runs: EvaluationRun[]; page: number }) {
 }
 
 function SetForm({ agentId, onCreated, onCancel }: { agentId: string; onCreated: (id: string) => void; onCancel: () => void }) {
+  const workspaceId = useWorkspaceId()
   const [name, setName] = useState('')
   const [cases, setCases] = useState<EvaluationCase[]>([{ question: '', expectedAnswer: '' }])
   const [approved, setApproved] = useState(false)
@@ -86,7 +88,7 @@ function SetForm({ agentId, onCreated, onCancel }: { agentId: string; onCreated:
     setSaving(true)
     setError('')
     try {
-      const result = await createEvaluationSetAction(agentId, name, cases, approved)
+      const result = await createEvaluationSetAction(workspaceId, agentId, name, cases, approved)
       if ('error' in result) setError(result.error)
       else onCreated(result.id)
     } catch { setError('Could not confirm the save. Refresh to check your sets.') }
@@ -123,6 +125,7 @@ function SetForm({ agentId, onCreated, onCancel }: { agentId: string; onCreated:
 }
 
 export function Evaluations({ agentId, sets, selected, runs, setsPage, runsPage, moreSets, moreRuns }: Props) {
+  const workspaceId = useWorkspaceId()
   const router = useRouter()
   const pathname = usePathname()
   const search = useSearchParams()
@@ -149,7 +152,7 @@ export function Evaluations({ agentId, sets, selected, runs, setsPage, runsPage,
     setRunning(true)
     setError('')
     try {
-      const result = await runEvaluationAction(agentId, selected.id, confirmed)
+      const result = await runEvaluationAction(workspaceId, agentId, selected.id, confirmed)
       if ('error' in result) setError(result.error)
       else {
         if (result.status === 'completed') toast.success('Evaluation complete')

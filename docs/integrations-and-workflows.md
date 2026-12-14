@@ -17,13 +17,21 @@ same customer token as their bearer API key. Never distribute the deployment
 master `END_USER_SIGNING_SECRET` to tenants. Customer credentials cannot access
 operator management routes.
 
-Create a collection with `POST /agents/:id/customer-knowledge-bases` and
+Each customer belongs to one organization and can use their saved facts and
+files across that organization's agents in private chats. See the
+[customer linking guide](organization-customers.md) for linking Telegram and
+WhatsApp to a single person. An operator can create collections before picking
+an agent with `POST /users/:userId/knowledge-bases`.
+
+Create a collection through an agent with `POST /agents/:id/customer-knowledge-bases` and
 `{"name":"My documents"}`. Signed customers are bound automatically; operators
 supply `endUserId`. Upload and inspect documents through
 `/knowledge-bases/:kbId/documents`. Customer requests can manage only their own
 collections and documents. Group turns exclude customer-private knowledge and
 personal memory. An agent's default KB remains available to every user of that
-agent; shared organization KBs remain readable by every organization agent.
+agent. Shared organization KBs remain readable by every organization agent.
+Signed customers can directly read their own documents and approved publications.
+Other business documents are available as context through the scoped chat service.
 
 Accepted upload text is encrypted in a PostgreSQL outbox atomically with the
 document. Redis carries a wake-up document ID rather than the sole source copy.

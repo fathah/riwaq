@@ -48,11 +48,10 @@ curl http://localhost:3000/health
 curl http://localhost:3000/ready
 ```
 
-The dashboard starts in setup mode until `RIWAQ_API_KEY` and
-`RIWAQ_DASHBOARD_TOKEN` are set in `.env`. Set `ADMIN_TOKEN` as well to enable
-organization listing, creation, rename, and workspace switching; Compose passes
-it to the console as the server-only `RIWAQ_ADMIN_TOKEN`. Follow the instructions at
-`http://localhost:3001`, then recreate only the web service:
+For the host dashboard, set `ADMIN_TOKEN` and a separate
+`RIWAQ_DASHBOARD_TOKEN` in `.env` before starting the stack. Compose forwards
+the admin credential by default. Open `http://localhost:3001` to create or
+switch organizations. When changing only dashboard settings, recreate the web service.
 
 ```bash
 docker compose up -d --force-recreate web
@@ -100,9 +99,16 @@ private Compose network. Their data is stored in named volumes, and `modelcache`
 keeps the local embedding model after its first download. The dashboard keeps
 `RIWAQ_API_KEY` on its server and protects the UI with `RIWAQ_DASHBOARD_TOKEN`.
 
-On the first boot, visit `http://localhost:3001`. If there is no organization API key
-yet, create an organization as shown on the setup page, add the returned one-time key
-to `.env.production`, and recreate the web container:
+The default dashboard is for **host administrators**. Set a unique strong
+`RIWAQ_DASHBOARD_TOKEN` and open **Organizations** to create the first business.
+Save its one-time key. Anyone with the host console login has access to every business.
+
+For a dashboard restricted to one business, set `RIWAQ_ADMIN_TOKEN=` explicitly
+empty in the Compose environment and set `RIWAQ_API_KEY` to that business's key.
+Keep the API's `ADMIN_TOKEN` configured. To offer multiple independent dashboards,
+run separate web services with distinct hostnames and login tokens against one API.
+See [organization setup](docs/organization-customers.md). Recreate a web service after
+changing its configuration.
 
 ```bash
 docker compose --env-file .env.production -f docker-compose.prod.yml up -d --force-recreate web

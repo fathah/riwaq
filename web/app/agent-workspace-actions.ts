@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache'
 import { requireDashboardSession } from '../lib/auth'
 import {
-  approveLearnedAnswer, cancelReminder, createReminder, getReminderDeliveries,
+  matchesWorkspace, approveLearnedAnswer, cancelReminder, createReminder, getReminderDeliveries,
   rejectLearnedAnswer, retryLearnedAnswer, retryReminder,
 } from '../lib/riwaq'
 import type { CreateReminderInput, ReminderDelivery } from '../lib/riwaq'
@@ -19,12 +19,13 @@ function validId(value: unknown): value is string {
 }
 
 export async function reviewLearnedAnswerAction(
-  agentId: string,
+  workspaceId: string, agentId: string,
   answerId: string,
   action: 'approve' | 'reject' | 'retry',
   input?: { question: string; answer: string; confirmShared: boolean },
 ): Promise<ActionResult> {
   await requireDashboardSession()
+  if (!await matchesWorkspace(workspaceId)) return { error: 'Workspace changed. Reopen the intended organization.' }
   if (!validId(agentId) || !validId(answerId)) return { error: 'Agent and learned answer are required' }
   try {
     let message: string
@@ -50,8 +51,9 @@ export async function reviewLearnedAnswerAction(
   } catch (error) { return { error: errorMessage(error) } }
 }
 
-export async function createReminderAction(agentId: string, input: CreateReminderInput): Promise<ActionResult> {
+export async function createReminderAction(workspaceId: string, agentId: string, input: CreateReminderInput): Promise<ActionResult> {
   await requireDashboardSession()
+  if (!await matchesWorkspace(workspaceId)) return { error: 'Workspace changed. Reopen the intended organization.' }
   if (!validId(agentId)) return { error: 'Agent is required' }
   const title = typeof input?.title === 'string' ? input.title.trim() : ''
   const message = typeof input?.message === 'string' ? input.message.trim() : ''
@@ -69,8 +71,9 @@ export async function createReminderAction(agentId: string, input: CreateReminde
   } catch (error) { return { error: errorMessage(error) } }
 }
 
-export async function manageReminderAction(agentId: string, reminderId: string, action: 'cancel' | 'retry'): Promise<ActionResult> {
+export async function manageReminderAction(workspaceId: string, agentId: string, reminderId: string, action: 'cancel' | 'retry'): Promise<ActionResult> {
   await requireDashboardSession()
+  if (!await matchesWorkspace(workspaceId)) return { error: 'Workspace changed. Reopen the intended organization.' }
   if (!validId(agentId) || !validId(reminderId)) return { error: 'Agent and reminder are required' }
   try {
     if (action === 'cancel') await cancelReminder(agentId, reminderId)
@@ -81,8 +84,9 @@ export async function manageReminderAction(agentId: string, reminderId: string, 
   } catch (error) { return { error: errorMessage(error) } }
 }
 
-export async function getReminderDeliveriesAction(agentId: string, reminderId: string): Promise<{ error?: string; deliveries?: ReminderDelivery[] }> {
+export async function getReminderDeliveriesAction(workspaceId: string, agentId: string, reminderId: string): Promise<{ error?: string; deliveries?: ReminderDelivery[] }> {
   await requireDashboardSession()
+  if (!await matchesWorkspace(workspaceId)) return { error: 'Workspace changed. Reopen the intended organization.' }
   if (!validId(agentId) || !validId(reminderId)) return { error: 'Agent and reminder are required' }
   try { return { deliveries: await getReminderDeliveries(agentId, reminderId) } }
   catch (error) { return { error: errorMessage(error) } }

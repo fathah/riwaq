@@ -1,13 +1,13 @@
 import { NextResponse } from 'next/server'
 import { isDashboardAuthenticated } from '../../../../lib/auth'
-import { ratePlaygroundMessage, RiwaqApiError } from '../../../../lib/riwaq'
+import { ratePlaygroundMessage, RiwaqApiError, matchesWorkspace } from '../../../../lib/riwaq'
 
 export async function POST(request: Request) {
   if (!(await isDashboardAuthenticated())) {
     return NextResponse.json({ error: 'Dashboard authentication required' }, { status: 401 })
   }
 
-  const body = await request.json().catch(() => null) as { messageId?: unknown; rating?: unknown; correction?: unknown } | null
+  const body = await request.json().catch(() => null) as { workspaceId?: unknown; messageId?: unknown; rating?: unknown; correction?: unknown } | null
   const messageId = typeof body?.messageId === 'string' ? body.messageId.trim() : ''
   if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(messageId)) {
     return NextResponse.json({ error: 'A saved assistant message is required' }, { status: 400 })
@@ -25,6 +25,7 @@ export async function POST(request: Request) {
   }
 
   try {
+    if (!(await matchesWorkspace(body?.workspaceId))) return NextResponse.json({ error: 'Workspace changed. Reopen the Playground.' }, { status: 409 })
     return NextResponse.json(await ratePlaygroundMessage(messageId, body.rating, correction))
   } catch (error) {
     if (error instanceof RiwaqApiError) {

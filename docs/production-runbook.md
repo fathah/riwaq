@@ -146,6 +146,17 @@ The Node process runs directly as container PID 1 so SIGTERM reaches its bounded
 shutdown handler. Verify readiness after restart and inspect ingestion, learning,
 channel, schedule and external-action failures before enabling traffic.
 
+### Upgrade to API 1.8.0
+
+Read the [customer migration checklist](organization-customers.md#upgrade-an-existing-installation)
+before starting the new server. Confirm each organization uses stable, unique
+customer IDs across agents. Back up PostgreSQL and stop older workers and API
+replicas. Startup migration `0042` shares customer facts and personal collections
+across agents for that customer. Migration `0043` binds queued messages to sender
+links. Check pending channel events and test one private conversation across two
+agents after the upgrade. A business using a custom provider URL different from
+the deployment default must supply its own provider key.
+
 ### Upgrade to API 1.7.0
 
 Back up PostgreSQL before the upgrade. The startup migration runner applies
@@ -188,10 +199,11 @@ actions; set tools to 0 to disable them. Chat tools can operate only on the
 authenticated user's reminders and memories and the agent's permitted knowledge.
 Use `GET /agents/:id/capabilities` to inspect the enabled surface.
 
-Production operator Playground requests require `RIWAQ_ADMIN_TOKEN` on the dashboard
-server as well as the selected organization key and dashboard login token. Compose
-forwards `ADMIN_TOKEN` automatically. Keep this credential server-side; public chat
-clients should use their signed `X-End-User-Token` instead.
+The default Compose dashboard receives the host admin credential and can manage
+all organizations. For a business console set `RIWAQ_ADMIN_TOKEN=` explicitly
+empty, provide only that organization's `RIWAQ_API_KEY`, and assign a unique login
+token. Its Playground issues short-lived customer credentials on the server.
+Reserve `riwaq-console-playground` for these test conversations.
 
 ## Learning recovery
 

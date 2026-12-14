@@ -1,9 +1,8 @@
 'use client'
 
 import { useActionState, useEffect, useState } from 'react'
-import { useRouter } from 'next/navigation'
 import toast from 'react-hot-toast'
-import { createOrganizationAction, renameOrganizationAction, type CreateOrganizationState } from '../app/actions'
+import { createOrganizationAction, renameOrganizationAction, switchOrganizationAction, type CreateOrganizationState } from '../app/actions'
 import type { ManagedOrganization } from '../lib/riwaq'
 import { Modal } from './modal'
 
@@ -11,7 +10,6 @@ const initialState: CreateOrganizationState = {}
 
 function CreateOrganizationForm() {
   const [state, action, pending] = useActionState(createOrganizationAction, initialState)
-  const router = useRouter()
 
   useEffect(() => { if (state.error) toast.error(state.error) }, [state.error])
 
@@ -22,7 +20,10 @@ function CreateOrganizationForm() {
         <code>{state.apiKey}</code>
         <footer className="modal-actions">
           <button className="button button-secondary" type="button" onClick={async () => { await navigator.clipboard.writeText(state.apiKey!); toast.success('API key copied') }}>Copy API key</button>
-          <button className="button button-primary" type="button" onClick={() => { router.push('/overview'); router.refresh() }}>Open organization</button>
+          <form action={switchOrganizationAction}>
+            <input name="organizationId" type="hidden" value={state.organizationId} />
+            <button className="button button-primary" type="submit">Open organization</button>
+          </form>
         </footer>
       </div>
     )

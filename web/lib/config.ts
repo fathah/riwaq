@@ -1,9 +1,3 @@
-export const DASHBOARD_ENV_NAMES = [
-  'RIWAQ_API_URL',
-  'RIWAQ_API_KEY',
-  'RIWAQ_DASHBOARD_TOKEN',
-] as const
-
 export type DashboardConfig = {
   apiUrl: string
   publicApiUrl: string
@@ -38,7 +32,7 @@ export function getDashboardSetup(): DashboardSetup {
     }
   }
 
-  if (!apiKey) issues.push('RIWAQ_API_KEY is not set')
+  if (!apiKey && !adminToken) issues.push('Set RIWAQ_ADMIN_TOKEN for a host console or RIWAQ_API_KEY for a single organization')
   if (!accessToken) issues.push('RIWAQ_DASHBOARD_TOKEN is not set')
   else if (accessToken.length < 32) issues.push('RIWAQ_DASHBOARD_TOKEN must be at least 32 characters')
 

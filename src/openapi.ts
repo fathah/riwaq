@@ -17,6 +17,26 @@ const pageParams = [
   { name: 'offset', in: 'query', required: false, schema: { type: 'integer', minimum: 0 } },
 ] as const
 
+const userParam = { name: 'userId', in: 'path', required: true, schema: { type: 'string' } } as const
+const memoryParam = { name: 'memoryId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } } as const
+const kbParam = { name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } } as const
+const searchParam = (maxLength: number, description = 'Case-insensitive substring of name or exact ID') => ({
+  name: 'search', in: 'query', description, schema: { type: 'string', maxLength },
+})
+const factBody = {
+  required: true, content: { 'application/json': { schema: {
+    type: 'object', required: ['fact'], additionalProperties: false,
+    properties: { fact: { type: 'string', minLength: 1, maxLength: 1000 } },
+  } } },
+}
+const kbBody = {
+  required: true, content: { 'application/json': { schema: {
+    type: 'object', required: ['name'], additionalProperties: false,
+    properties: { name: { type: 'string', minLength: 1, maxLength: 300 } },
+  } } },
+}
+const factResponse = { description: 'Saved fact', content: { 'application/json': { schema: { $ref: '#/components/schemas/Memory' } } } }
+
 const idempotencyKey = {
   name: 'Idempotency-Key', in: 'header', schema: { type: 'string', maxLength: 200 },
   description: 'Use a unique value per logical request. Retry with the same input to resume saved tool actions. The provider may regenerate the final text.',
@@ -25,7 +45,7 @@ const skillScope = [agentIdParam, {
   name: 'endUserId', in: 'query', schema: { type: 'string', minLength: 1, maxLength: 500 },
   description: 'Required with an operator key. A customer token always selects its signed identity.',
 }] as const
-const skillSecurity = [{ orgApiKey: [] }, { endUserToken: [] }, { customerBearer: [] }]
+const customerSecurity = [{ orgApiKey: [] }, { endUserToken: [] }, { customerBearer: [] }]
 const skillId = { type: 'string', pattern: '^[0-9a-f]{64}$' }
 const learnedSkill = {
   type: 'object', required: ['id', 'trigger', 'steps'], properties: {
@@ -43,9 +63,9 @@ export const openApiDocument = {
   openapi: '3.1.0',
   info: {
     title: 'Riwaq API',
-    version: '1.7.0',
+    version: '1.8.0',
     description:
-      'Multi-tenant AI agent infrastructure: RAG + per-agent memory + question analytics, ' +
+      'Multi-tenant AI agent infrastructure: RAG + organization customer memory + question analytics, ' +
       'customer-private knowledge, intent routing, encrypted business API tools, cron workflows, WhatsApp/Telegram delivery and an ' +
       'OpenAI-compatible chat surface. Customer tokens can authenticate scoped routes without an organization API key.',
   },
@@ -177,7 +197,7 @@ export const openApiDocument = {
         required: ['id', 'endUserId', 'fact', 'updatedAt'],
         properties: {
           id: { type: 'string', format: 'uuid' },
-          endUserId: { type: ['string', 'null'], description: 'Null means agent-wide; otherwise isolated to this end-user identity.' },
+          endUserId: { type: ['string', 'null'], description: 'Null means agent-wide. Personal facts follow one customer across agents in this organization.' },
           fact: { type: 'string', maxLength: 1000 },
           updatedAt: { type: 'string', format: 'date-time' },
         },
@@ -347,8 +367,8 @@ export const openApiDocument = {
       post:{tags:['Users'],summary:'Operator: issue an expiring organization-bound customer token',security:[{orgApiKey:[]}],parameters:[{name:'userId',in:'path',required:true,schema:{type:'string'}}],requestBody:{content:{'application/json':{schema:{type:'object',additionalProperties:false,properties:{expiresInSeconds:{type:'integer',minimum:60,maximum:86400,default:3600}}}}}},responses:{'201':{description:'Token and expiresAt; Cache-Control no-store'},'403':{description:'Operator credentials required'},'404':{description:'Customer not found'}}},
     },
     '/agents/{id}/customer-knowledge-bases': {
-      get:{tags:['Knowledge'],summary:'List customer-private knowledge collections',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam,{name:'endUserId',in:'query',schema:{type:'string'}}],responses:{'200':{description:'Own customer collections, or operator-selected customer'}}},
-      post:{tags:['Knowledge'],summary:'Create a customer-private collection; signed identity overrides caller scope',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam],requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['name'],properties:{name:{type:'string',maxLength:200},endUserId:{type:'string',maxLength:500}}}}}},responses:{'201':{description:'Customer-private collection'},'403':{description:'Customer scope mismatch'}}},
+      get:{tags:['Knowledge'],summary:'List organization customer collections across agents, scoped to self with a signed token',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam,...pageParams,{name:'endUserId',in:'query',schema:{type:'string'}}],responses:{'200':{description:'Own customer collections, or operator-selected customer'}}},
+      post:{tags:['Knowledge'],summary:'Create a customer collection for use across agents in private chats',security:[{orgApiKey:[]},{endUserToken:[]},{customerBearer:[]}],parameters:[agentIdParam],requestBody:{required:true,content:{'application/json':{schema:{type:'object',required:['name'],properties:{name:{type:'string',maxLength:300},endUserId:{type:'string',maxLength:500}}}}}},responses:{'201':{description:'Customer-private collection'},'403':{description:'Customer scope mismatch'}}},
     },
     '/integration-secrets': {
       get:{tags:['Integrations'],summary:'Operator: list integration credential metadata; values never returned',security:[{orgApiKey:[]}],responses:{'200':{description:'Secret metadata'}}},
@@ -425,7 +445,7 @@ export const openApiDocument = {
       get: { tags: ['Organizations'], summary: 'Current org + LLM config (key masked)', security: [{ orgApiKey: [] }], responses: { '200': { description: 'Org' } } },
     },
     '/organizations/usage': {
-      get: { tags: ['Organizations'], summary: 'Persistent usage + live storage counts and ceilings', security: [{ orgApiKey: [] }], responses: { '200': { description: 'Usage snapshot' } } },
+      get: { tags: ['Organizations'], summary: 'Persistent usage + live storage counts and ceilings', security: [{ orgApiKey: [] }], responses: { '200': { description: 'Usage includes live counts of agents, knowledgeBases and sharedKnowledgeBases for this organization' } } },
     },
     '/admin/organizations': {
       get: {
@@ -480,7 +500,7 @@ export const openApiDocument = {
         tags: ['Agents'],
         summary: "List the org's agents (paginated)",
         security: [{ orgApiKey: [] }],
-        parameters: [...pageParams],
+        parameters: [...pageParams, searchParam(200)],
         responses: { '200': { description: 'Agents' } },
       },
       post: {
@@ -505,9 +525,9 @@ export const openApiDocument = {
     '/agents/{id}/memories': {
       get: {
         tags: ['Memory'],
-        summary: 'List an agent’s long-term memories without embedding vectors',
+        summary: 'List agent-wide notes and organization customer facts',
         security: [{ orgApiKey: [] }],
-        parameters: [agentIdParam, ...pageParams],
+        parameters: [agentIdParam, ...pageParams, { name: 'scope', in: 'query', schema: { enum: ['all', 'agent'], default: 'all' }, description: 'Use agent to include only this agent’s notes' }],
         responses: { '200': { description: 'Memories', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/Memory' } } } } }, '404': { description: 'Agent not found' } },
       },
       post: {
@@ -515,12 +535,12 @@ export const openApiDocument = {
         summary: 'Add an agent-wide or end-user memory and generate its embedding',
         security: [{ orgApiKey: [] }],
         parameters: [agentIdParam],
-        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['fact'], properties: { fact: { type: 'string', minLength: 1, maxLength: 1000 }, endUserId: { type: ['string', 'null'], maxLength: 500 } } } } } },
+        requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', additionalProperties: false, required: ['fact'], properties: { fact: { type: 'string', minLength: 1, maxLength: 1000 }, endUserId: { type: ['string', 'null'], maxLength: 500 } } } } } },
         responses: { '201': { description: 'Created', content: { 'application/json': { schema: { $ref: '#/components/schemas/Memory' } } } }, '400': { description: 'Invalid memory' }, '404': { description: 'Agent not found' } },
       },
       delete: {
         tags: ['Memory'],
-        summary: 'Forget every memory for one end user',
+        summary: 'Forget this customer’s facts across the entire organization',
         security: [{ orgApiKey: [] }],
         parameters: [agentIdParam, { name: 'endUserId', in: 'query', required: true, schema: { type: 'string', minLength: 1, maxLength: 500 } }],
         responses: { '200': { description: 'Deleted count' }, '400': { description: 'Missing endUserId' }, '404': { description: 'Agent not found' } },
@@ -546,13 +566,13 @@ export const openApiDocument = {
 
     // --- Organization users + external identities ---
     '/users': {
-      get: { tags: ['Users'], summary: 'List canonical organization users', security: [{ orgApiKey: [] }], parameters: [...pageParams], responses: { '200': { description: 'Users', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/EndUser' } } } } } } },
+      get: { tags: ['Users'], summary: 'List canonical organization users', security: [{ orgApiKey: [] }], parameters: [...pageParams, searchParam(500, 'Case-insensitive substring of customer ID or display name')], responses: { '200': { description: 'Users', content: { 'application/json': { schema: { type: 'array', items: { $ref: '#/components/schemas/EndUser' } } } } } } },
     },
     '/users/connect': {
       post: {
         tags: ['Users'],
         summary: 'Idempotently create a user and connect an external platform identity',
-        description: 'Use the stable user ID from the business database. Set mergeExisting to migrate an auto-provisioned platform user and its durable state.',
+        description: 'Use the stable business customer ID. Telegram uses a numeric sender ID in the default namespace. WhatsApp uses a phone number with country code or business-scoped user ID in the WhatsApp Business Account ID namespace. Only set mergeExisting after verifying ownership of both records.',
         security: [{ orgApiKey: [] }],
         requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['userId'], properties: { userId: { type: 'string', minLength: 1, maxLength: 500 }, displayName: { type: ['string', 'null'], maxLength: 200 }, provider: { type: 'string', maxLength: 100 }, namespace: { type: 'string', maxLength: 200, default: 'default' }, externalUserId: { type: 'string', maxLength: 500 }, mergeExisting: { type: 'boolean', default: false } } } } } },
         responses: { '200': { description: 'Connected' }, '400': { description: 'Invalid identity' }, '409': { description: 'Identity already belongs to another canonical user' } },
@@ -563,7 +583,49 @@ export const openApiDocument = {
       patch: { tags: ['Users'], summary: 'Update a user display name', security: [{ orgApiKey: [] }], parameters: [{ name: 'userId', in: 'path', required: true, schema: { type: 'string' } }], requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['displayName'], properties: { displayName: { type: ['string', 'null'], maxLength: 200 } } } } } }, responses: { '200': { description: 'Updated' }, '404': { description: 'User not found' } } },
     },
     '/users/{userId}/memories': {
-      get: { tags: ['Users', 'Memory'], summary: 'List this user’s memories across organization agents', security: [{ orgApiKey: [] }], parameters: [{ name: 'userId', in: 'path', required: true, schema: { type: 'string' } }, ...pageParams], responses: { '200': { description: 'User memories with agent names' }, '404': { description: 'User not found' } } },
+      get: {
+        tags: ['Users', 'Memory'], summary: 'List customer facts with optional originating agent',
+        security: [{ orgApiKey: [] }], parameters: [userParam, ...pageParams],
+        responses: { '200': { description: 'Customer facts', content: { 'application/json': { schema: {
+          type: 'array', items: { allOf: [{ $ref: '#/components/schemas/Memory' }, { type: 'object', properties: {
+            agentId: { type: ['string', 'null'], format: 'uuid' }, agentName: { type: ['string', 'null'] },
+          } }] },
+        } } } }, '404': { description: 'User not found' } },
+      },
+      post: {
+        tags: ['Users', 'Memory'], summary: 'Save a customer fact for private chats across agents',
+        security: [{ orgApiKey: [] }], parameters: [userParam], requestBody: factBody,
+        responses: { '201': factResponse, '400': { description: 'Invalid fact' }, '404': { description: 'User not found' } },
+      },
+      delete: {
+        tags: ['Users', 'Memory'], summary: 'Forget all facts for this customer across organization agents',
+        security: [{ orgApiKey: [] }], parameters: [userParam],
+        responses: { '200': { description: 'Deleted count' }, '404': { description: 'User not found' } },
+      },
+    },
+    '/users/{userId}/memories/{memoryId}': {
+      patch: {
+        tags: ['Users', 'Memory'], summary: 'Correct one customer fact',
+        security: [{ orgApiKey: [] }], parameters: [userParam, memoryParam], requestBody: factBody,
+        responses: { '200': factResponse, '400': { description: 'Invalid fact' }, '404': { description: 'Memory not found' } },
+      },
+      delete: {
+        tags: ['Users', 'Memory'], summary: 'Forget one customer fact',
+        security: [{ orgApiKey: [] }], parameters: [userParam, memoryParam],
+        responses: { '200': { description: 'Deleted' }, '404': { description: 'Memory not found' } },
+      },
+    },
+    '/users/{userId}/knowledge-bases': {
+      get: {
+        tags: ['Users', 'Knowledge'], summary: 'List this customer’s private collections across agents',
+        security: [{ orgApiKey: [] }], parameters: [userParam, ...pageParams],
+        responses: { '200': { description: 'Collections' }, '404': { description: 'User not found' } },
+      },
+      post: {
+        tags: ['Users', 'Knowledge'], summary: 'Create a private collection for an existing customer',
+        security: [{ orgApiKey: [] }], parameters: [userParam], requestBody: kbBody,
+        responses: { '201': { description: 'Created' }, '400': { description: 'Invalid name' }, '404': { description: 'User not found' } },
+      },
     },
     '/users/{userId}/identities/{identityId}': {
       delete: { tags: ['Users'], summary: 'Disconnect one external identity without deleting the canonical user', security: [{ orgApiKey: [] }], parameters: [{ name: 'userId', in: 'path', required: true, schema: { type: 'string' } }, { name: 'identityId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'Disconnected' }, '404': { description: 'Identity not found' } } },
@@ -598,11 +660,23 @@ export const openApiDocument = {
 
     // --- Knowledge bases + documents ---
     '/knowledge-bases': {
-      post: { tags: ['Knowledge'], summary: 'Create an organization-wide shared KB', security: [{ orgApiKey: [] }], responses: { '201': { description: 'Created and readable by every organization agent' } } },
-      get: { tags: ['Knowledge'], summary: "List the org's KBs (paginated)", security: [{ orgApiKey: [] }], parameters: [...pageParams], responses: { '200': { description: 'KBs' } } },
+      post: { tags: ['Knowledge'], summary: 'Create an organization-wide shared KB', requestBody: kbBody, security: [{ orgApiKey: [] }], responses: { '201': { description: 'Created and readable by every organization agent' } } },
+      get: { tags: ['Knowledge'], summary: 'List all organization collections or only the signed customer’s collections', security: customerSecurity, parameters: [...pageParams, searchParam(300)], responses: { '200': { description: 'KBs' } } },
+    },
+    '/knowledge-bases/{kbId}': {
+      get: {
+        tags: ['Knowledge'], summary: 'Get collection metadata in this organization',
+        security: [{ orgApiKey: [] }], parameters: [kbParam],
+        responses: { '200': { description: 'Collection' }, '404': { description: 'Collection not found' } },
+      },
+      delete: {
+        tags: ['Knowledge'], summary: 'Delete a customer collection and its documents',
+        security: customerSecurity, parameters: [kbParam],
+        responses: { '200': { description: 'Deleted' }, '400': { description: 'Business collection' }, '404': { description: 'Collection not found' } },
+      },
     },
     '/agents/{id}/knowledge-bases': {
-      get: { tags: ['Knowledge'], summary: 'KBs an agent can read (private + shared)', security: [{ orgApiKey: [] }], parameters: [agentIdParam], responses: { '200': { description: 'KBs' } } },
+      get: { tags: ['Knowledge'], summary: 'Agent and shared collections, plus personal collections for a signed customer', security: customerSecurity, parameters: [agentIdParam], responses: { '200': { description: 'KBs' } } },
       post: {
         tags: ['Knowledge'],
         summary: 'Record a legacy shared-KB association',
@@ -620,19 +694,19 @@ export const openApiDocument = {
       post: {
         tags: ['Knowledge'],
         summary: 'Upload a document (multipart file, or JSON { text, name }) → async ingest',
-        security: [{ orgApiKey: [] }],
+        security: customerSecurity,
         parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }],
         requestBody: { content: { 'multipart/form-data': { schema: { type: 'object', properties: { file: { type: 'string', format: 'binary' }, name: { type: 'string' } } } }, 'application/json': { schema: { type: 'object', properties: { text: { type: 'string' }, name: { type: 'string' } } } } } },
         responses: { '202': { description: 'Accepted (processing)' }, '413': { description: 'Too large' }, '422': { description: 'No searchable text' }, '429': { description: 'Storage quota exceeded' } },
       },
-      get: { tags: ['Knowledge'], summary: 'List documents in a KB (paginated)', security: [{ orgApiKey: [] }], parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, ...pageParams], responses: { '200': { description: 'Documents' } } },
+      get: { tags: ['Knowledge'], summary: 'List documents. Customer tokens can read personal files and approved publications only', security: customerSecurity, parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, ...pageParams], responses: { '200': { description: 'Documents' } } },
     },
     '/agents/{id}/documents': {
       post: { tags: ['Knowledge'], summary: "Convenience: upload into the agent's private KB", security: [{ orgApiKey: [] }], parameters: [agentIdParam], responses: { '202': { description: 'Accepted' }, '422': { description: 'No searchable text' } } },
     },
     '/knowledge-bases/{kbId}/documents/{docId}': {
-      get: { tags: ['Knowledge'], summary: 'Inspect a document and its indexed text chunks', security: [{ orgApiKey: [] }], parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'docId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, ...pageParams], responses: { '200': { description: 'Document and indexed chunks' }, '404': { description: 'Not found' } } },
-      delete: { tags: ['Knowledge'], summary: 'Delete a document (cascades to chunks)', security: [{ orgApiKey: [] }], parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'docId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'Deleted' }, '404': { description: 'Not found' } } },
+      get: { tags: ['Knowledge'], summary: 'Inspect indexed text. Customer tokens can read personal files and approved publications only', security: customerSecurity, parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'docId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, ...pageParams], responses: { '200': { description: 'Document and indexed chunks' }, '404': { description: 'Not found' } } },
+      delete: { tags: ['Knowledge'], summary: 'Delete a document (cascades to chunks)', security: customerSecurity, parameters: [{ name: 'kbId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }, { name: 'docId', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } }], responses: { '200': { description: 'Deleted' }, '404': { description: 'Not found' } } },
     },
 
     '/agents/{id}/capabilities': {
@@ -692,7 +766,7 @@ export const openApiDocument = {
     '/agents/{id}/learned-skills': {
       get: {
         tags: ['Self-learning'], summary: 'List private read-only routines for one customer',
-        security: skillSecurity, parameters: [...skillScope, ...pageParams],
+        security: customerSecurity, parameters: [...skillScope, ...pageParams],
         responses: {
           '200': { description: 'Active skills', content: { 'application/json': { schema: { type: 'array', items: learnedSkill } } } },
           '400': { description: 'Missing customer identity' }, '403': { description: 'Customer scope mismatch' }, '404': { description: 'Agent not found' },
@@ -702,7 +776,7 @@ export const openApiDocument = {
     '/agents/{id}/learned-skills/{skillId}': {
       delete: {
         tags: ['Self-learning'], summary: 'Forget a learned routine while preserving chat history',
-        security: skillSecurity, parameters: [...skillScope, { name: 'skillId', in: 'path', required: true, schema: skillId }],
+        security: customerSecurity, parameters: [...skillScope, { name: 'skillId', in: 'path', required: true, schema: skillId }],
         responses: { '200': { description: 'Forgotten' }, '400': { description: 'Missing customer identity' }, '403': { description: 'Customer scope mismatch' }, '404': { description: 'Skill or agent not found' } },
       },
     },

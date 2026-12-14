@@ -2,11 +2,14 @@
 <img src="./assets/riwaq.webp" width="50%"/>
 </p>
 
-Multi-tenant AI agent infrastructure. **RAG + per-agent memory + question analytics +
-reviewed learning + scoped actions + scheduled reminders + messaging channels**. One backend hosts many
-organizations, each with many independent agents. Every agent has its own private
-knowledge base. Every **shared** knowledge base is readable by all agents in the
-same organization; agent links do not restrict that access.
+Riwaq is a self-hosted, API-first AI agent manager. One installation hosts many
+businesses. Each **organization** owns its customers, shared knowledge and agents.
+Each **agent** also has its own instructions and private knowledge base. In private
+chats, the same **customer** can move between agents and linked channels with their
+saved facts and files. Other customers and businesses have separate records.
+
+See [Organizations, agents and customers](docs/organization-customers.md) for setup,
+a phone order example and the **upgrade checklist for existing customer IDs**.
 
 Provider-agnostic on both sides:
 
@@ -85,7 +88,7 @@ TLS certificate, reverse proxy, or additional gateway service.
 
 Every Telegram message enters the canonical agent chat service, so answers and
 learning stay consistent with the Playground and HTTP API. A new Telegram contact is
-auto-provisioned as `telegram:<user-id>`. It can later be linked to the business's
+usually provisioned as `telegram:<user-id>`. A collision or retired ID gets a fresh ID. It can later be linked to the business's
 canonical customer ID from **Users** (or `POST /users/connect`), migrating memories
 and reminders. Group participants do not share conversation history. `/new` starts a
 fresh conversation.
@@ -114,8 +117,9 @@ and canonical pipeline through signed HTTPS webhooks. See
 | --- | --- |
 | Agent private KB | All users of its owning agent |
 | Organization shared KB | All agents and their users in the organization |
-| Customer-private KB | Canonical customer through the owning agent; organization operators can manage it; excluded from groups |
-| User memory, conversations, reminders | Bound to agent and canonical user; operators can manage their organization |
+| Customer profile, personal facts and customer files | The same customer in private chats with any agent of this organization. Excluded from groups. |
+| Agent-wide notes and instructions | The owning agent only |
+| Conversation history, reminders, workflows and action permissions | Bound to the agent and customer. Private and group histories are separate. |
 | Learning review candidates | Operator-only until exact reviewed text is published |
 
 Organization boundaries are enforced by authenticated routes and database constraints.
@@ -131,6 +135,8 @@ together:
 
 ```bash
 cp .env.example .env
+# For signed customer chats, set END_USER_SIGNING_SECRET with openssl rand -base64 32.
+# Use a separate random value for SECRET_ENCRYPTION_KEY.
 # Set an LLM: ANTHROPIC_API_KEY, or OPENAI_API_KEY + OPENAI_BASE_URL for any
 # OpenAI-compatible endpoint (OpenAI, Groq, OpenRouter, Ollama…). Embeddings work
 # out of the box with no key (offline local model); see "Embeddings" below.
@@ -145,9 +151,8 @@ curl localhost:3000/health      # {"ok":true}
 ```
 
 The optional Next.js management console is available at `http://localhost:3001`.
-On first boot it shows the missing server-side environment values and walks you
-through creating an organization, setting `RIWAQ_API_KEY`, and protecting the
-console with `RIWAQ_DASHBOARD_TOKEN`.
+Set a strong `RIWAQ_DASHBOARD_TOKEN` and the API's `ADMIN_TOKEN` to create your
+first business in **Organizations**. The host console can manage every business.
 
 For a production-style deployment using the published
 `ghcr.io/fathah/riwaq:latest` image:
@@ -173,10 +178,11 @@ The dashboard in [`web/`](web/) is a separate Next.js App Router application. It
 keeps the organization API key on the server and protects management actions with
 an HTTP-only signed session.
 
-In production, the console's operator Playground requires `RIWAQ_ADMIN_TOKEN` on
-the dashboard server in addition to its organization key and dashboard login token.
-Docker Compose forwards `ADMIN_TOKEN` under that name. Public chat integrations
-instead authenticate their users with `X-End-User-Token`.
+By default Compose passes the host's `ADMIN_TOKEN` to the dashboard. **Keep that
+console private to the host.** To give a business its own console, run a separate
+web service against the same API with `RIWAQ_ADMIN_TOKEN=` explicitly empty, only
+that organization's `RIWAQ_API_KEY`, and a unique `RIWAQ_DASHBOARD_TOKEN`. The
+single-business Playground obtains a short-lived customer token on the server.
 
 It currently provides:
 
@@ -228,7 +234,7 @@ and does not expose management actions.
 B=http://localhost:3000
 
 # 1. Create an org — save the apiKey it returns
-curl -sX POST $B/organizations -H 'content-type: application/json' -d '{"name":"Acme"}'
+curl -sX POST $B/organizations -H "X-Admin-Token: $ADMIN_TOKEN" -H 'content-type: application/json' -d '{"name":"Acme"}'
 KEY=riwaq_...        # from the response
 
 # 2. Create an agent (auto-creates its private KB)
@@ -254,18 +260,22 @@ curl -sX POST $B/agents/$AGENT/documents -H "authorization: Bearer $KEY" \
 #    …or upload a file (pdf / txt / md):
 curl -sX POST $B/agents/$AGENT/documents -H "authorization: Bearer $KEY" -F file=@handbook.pdf
 
-# 4. Chat
-curl -sX POST $B/agents/$AGENT/chat -H "authorization: Bearer $KEY" \
+# 4. After authenticating the customer, issue a token on the business backend.
+# Requires END_USER_SIGNING_SECRET on the API and jq in this shell.
+END_USER_TOKEN=$(curl -fsS -X POST "$B/users/customer_4821/token" \
+  -H "authorization: Bearer $KEY" -H 'content-type: application/json' -d '{}' | jq -er '.token')
+
+# Chat using only the signed customer credential.
+curl -sX POST $B/agents/$AGENT/chat -H "authorization: Bearer $END_USER_TOKEN" \
   -H 'content-type: application/json' \
-  -H "X-End-User-Token: $END_USER_TOKEN" \
-  -d '{"endUserId":"u_123","message":"What is the refund window?"}'
+  -d '{"message":"What is the refund window?"}'
 # → { conversationId, messageId, answer, citations:[...], model, usage, finishReason, actions, usageEstimated }   (canonical shape)
 #   add ?stream=1 for SSE (events: meta → token → done)
 #   add ?format=openai to get the OpenAI chat.completion shape from this same endpoint
 
 # 5. Feedback on an assistant message
-curl -sX POST $B/messages/<messageId>/feedback -H "authorization: Bearer $KEY" \
-  -H "X-End-User-Token: $END_USER_TOKEN" \
+MESSAGE_ID=...       # messageId from the chat response
+curl -sX POST "$B/messages/$MESSAGE_ID/feedback" -H "authorization: Bearer $END_USER_TOKEN" \
   -H 'content-type: application/json' -d '{"rating":"up"}'
 
 # 6. Analytics — most-asked topics, auto-clustered
@@ -284,6 +294,8 @@ agent override  →  organization config  →  .env default
 So an organization can **bring its own endpoint/key/model**, while the deployment-wide
 `.env` provides the fallback. `provider` is `anthropic` (Claude) or `openai` (**any**
 OpenAI-compatible endpoint: OpenAI, OpenRouter, Groq, Together, Ollama, vLLM, LM Studio…).
+When a business selects a different endpoint, configure its own provider key.
+Deployment credentials stay on the deployment's configured endpoint.
 
 **Per-organization** (most common — BYO key/endpoint):
 
@@ -572,7 +584,7 @@ Webhook payload:
 
 | Method | Path                                      | Notes                                                                             |
 | ------ | ----------------------------------------- | --------------------------------------------------------------------------------- |
-| POST   | `/organizations`                          | **public**; returns `apiKey` once                                                 |
+| POST   | `/organizations`                          | admin token when configured (required in production), returns `apiKey` once                                                 |
 | GET    | `/organizations/me`                       | current org + LLM config (key masked)                                             |
 | GET    | `/organizations/usage`                    | persistent token/spend usage + live storage counts and ceilings                   |
 | PUT    | `/organizations/llm`                      | set org LLM config `{ provider?, baseUrl?, apiKey?, model? }` (null clears)       |
@@ -580,17 +592,20 @@ Webhook payload:
 | PUT    | `/organizations/webhook`                  | set reminder webhook `{ url, secret? }`; returns signing secret once (null clears) |
 | POST   | `/agents`                                 | `{ name, systemPrompt?, provider?, model? }`; auto-creates the agent's private KB |
 | PATCH  | `/agents/:id`                             | update persistent agent instructions with `{ systemPrompt }`; empty clears custom instructions |
-| GET    | `/agents/:id/memories`                    | list long-term memories without exposing embedding vectors |
+| GET    | `/agents/:id/memories`                    | list organization customer facts and this agent’s notes, or only notes with `?scope=agent` |
 | POST   | `/agents/:id/memories`                    | add `{ fact, endUserId? }`; omit/null identity for agent-wide memory |
 | PATCH  | `/agents/:id/memories/:memoryId`          | edit a memory and regenerate its embedding |
 | DELETE | `/agents/:id/memories/:memoryId`          | delete one memory |
-| GET    | `/users`                                  | list canonical users in the organization |
+| GET    | `/users`                                  | search organization customers by ID or display name with `?search=` |
 | POST   | `/users/connect`                          | idempotently create/link `{ userId, provider?, namespace?, externalUserId?, mergeExisting? }` |
 | GET    | `/users/:userId`                          | user profile and connected platform identities |
 | PATCH  | `/users/:userId`                          | update `{ displayName }` |
-| GET    | `/users/:userId/memories`                 | user-specific memories across all agents |
+| GET, POST, DELETE | `/users/:userId/memories`       | list, add `{ fact }` or forget all personal facts across agents in the organization |
+| PATCH, DELETE | `/users/:userId/memories/:memoryId` | correct or delete one personal fact |
+| GET, POST | `/users/:userId/knowledge-bases`         | list or create a customer collection with `{ name }` |
+| GET, DELETE | `/knowledge-bases/:kbId`               | look up metadata as an operator, or remove a customer collection |
 | DELETE | `/users/:userId/identities/:identityId`   | disconnect one platform mapping without deleting user state |
-| GET    | `/agents`                                 | list the organization's agents (paginated)                                       |
+| GET    | `/agents`                                 | list agents with `?search=`, `limit` and `offset`                                       |
 | GET    | `/agents/:id/capabilities` | enabled built-in tools and descriptions |
 | GET    | `/agents/:id`                             | agent + accessible private/shared KBs                                             |
 | POST   | `/knowledge-bases`                        | create a shared KB                                                                |
@@ -635,19 +650,18 @@ Webhook payload:
 
 ```
 organization (tenant boundary, scoped by API key)
- ├── agent A ──── private KB A ─┐
- │                              ├──▶ agent retrieval = private KB + all org shared KBs
- │            ┌── shared KB X ──┘
- ├── agent B ─┤   (readable by A, B, and C)
- │            └── private KB B
- └── agent C ──── private KB C
+ ├── shared KBs ─────────────── available to every agent in this business
+ ├── customers
+ │    └── customer 42 ───────── linked channels, facts and files across private chats
+ ├── Sales ──────────────────── private Sales KB, instructions, conversations
+ └── Support ────────────────── private Support KB, instructions, conversations
 ```
 
-- **Knowledge bases are first-class.** Documents and chunks belong to a KB, not an agent;
-  an agent reads its own private KB and every shared KB in its organization. Retrieval resolves
-  the agent's full KB set, then does a top-k cosine search filtered to it.
-- **Memory** is per-agent (optionally per end-user): durable facts stored as text +
-  embedding, recalled by relevance and injected into the prompt.
+- **Retrieval** searches the organization's shared KBs, the active agent's private
+  KB and, in private chats, that customer's collections. Upload only business
+  content to an agent's private KB. Any customer of that agent can ask about it.
+- **Memory** follows the organization customer. Agents recall relevant or recent
+  personal facts. Agent-wide notes stay with the owning agent.
 - **Topics** form automatically — each question is embedded and assigned to the nearest
   topic centroid (whose centroid then shifts toward it via a running mean), or seeds a new
   cluster. Counts + recency give "most asked" with no manual tagging.

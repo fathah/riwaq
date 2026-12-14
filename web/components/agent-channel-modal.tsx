@@ -4,6 +4,7 @@ import { useFormStatus } from 'react-dom'
 import { connectTelegramAction, disconnectChannelAction } from '../app/actions'
 import type { Agent, AgentChannel } from '../lib/riwaq'
 import { Modal } from './modal'
+import { WorkspaceField } from './workspace'
 
 function Submit({ label, pendingLabel = 'Saving…' }: { label: string; pendingLabel?: string }) {
   const { pending } = useFormStatus()
@@ -22,6 +23,7 @@ export function AgentChannelModal({ agent, channel }: { agent: Agent; channel?: 
           {channel.lastError ? <p className="channel-error">{channel.lastError}</p> : null}
         </div>
         <form action={disconnectChannelAction} className="modal-form channel-disconnect-form">
+          <WorkspaceField />
           <input name="agentId" type="hidden" value={agent.id} />
           <input name="channelId" type="hidden" value={channel.id} />
           <footer className="modal-actions"><span>This stops polling and forgets the bot token.</span><Submit label="Disconnect" pendingLabel="Disconnecting…" /></footer>
@@ -33,6 +35,7 @@ export function AgentChannelModal({ agent, channel }: { agent: Agent; channel?: 
   return (
     <Modal tone="secondary" trigger="Connect Telegram" title="Connect Telegram" description={`Attach a Telegram bot to ${agent.name}.`}>
       <form action={connectTelegramAction} className="modal-form">
+        <WorkspaceField />
         <input name="agentId" type="hidden" value={agent.id} />
         <ol className="channel-steps">
           <li>Open <strong>@BotFather</strong> in Telegram.</li>

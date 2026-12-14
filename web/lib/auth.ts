@@ -1,13 +1,16 @@
 import { createHmac, timingSafeEqual } from 'node:crypto'
 import { cookies } from 'next/headers'
-import { getDashboardSetup } from './config'
+import { getDashboardSetup, type DashboardConfig } from './config'
 
 const COOKIE_NAME = 'riwaq_dashboard_session'
 const ORGANIZATION_COOKIE_NAME = 'riwaq_dashboard_organization'
-const SESSION_MESSAGE = 'riwaq-dashboard-authenticated-v1'
 
-function sessionValue(token: string): string {
-  return createHmac('sha256', token).update(SESSION_MESSAGE).digest('base64url')
+// Invalidate both cookies if a console is reassigned to a different API,
+// organization key, or privilege level, even if the login token was reused.
+function signature(config: DashboardConfig, purpose: 'login' | 'organization', id = ''): string {
+  return createHmac('sha256', config.accessToken)
+    .update(JSON.stringify(['riwaq-dashboard-v2', purpose, id, config.apiUrl, config.apiKey, config.adminToken]))
+    .digest('base64url')
 }
 
 function sameValue(left: string, right: string): boolean {
@@ -20,14 +23,14 @@ export async function isDashboardAuthenticated(): Promise<boolean> {
   const setup = getDashboardSetup()
   if (!setup.configured) return false
   const current = (await cookies()).get(COOKIE_NAME)?.value ?? ''
-  return sameValue(current, sessionValue(setup.config.accessToken))
+  return sameValue(current, signature(setup.config, 'login'))
 }
 
 export async function createDashboardSession(submittedToken: string): Promise<boolean> {
   const setup = getDashboardSetup()
   if (!setup.configured || !sameValue(submittedToken, setup.config.accessToken)) return false
 
-  ;(await cookies()).set(COOKIE_NAME, sessionValue(setup.config.accessToken), {
+  ;(await cookies()).set(COOKIE_NAME, signature(setup.config, 'login'), {
     httpOnly: true,
     sameSite: 'strict',
     secure: process.env.NODE_ENV === 'production',
@@ -46,27 +49,23 @@ export async function requireDashboardSession(): Promise<void> {
   if (!(await isDashboardAuthenticated())) throw new Error('Dashboard authentication required')
 }
 
-function organizationSignature(organizationId: string, token: string): string {
-  return createHmac('sha256', token).update(`riwaq-dashboard-organization:${organizationId}`).digest('base64url')
-}
-
 export async function getSelectedOrganizationId(): Promise<string | null> {
   const setup = getDashboardSetup()
-  if (!setup.configured) return null
+  if (!setup.configured || !setup.config.adminToken) return null
   const value = (await cookies()).get(ORGANIZATION_COOKIE_NAME)?.value ?? ''
   const separator = value.lastIndexOf('.')
   if (separator < 1) return null
   const organizationId = value.slice(0, separator)
-  const signature = value.slice(separator + 1)
-  return sameValue(signature, organizationSignature(organizationId, setup.config.accessToken)) ? organizationId : null
+  const signed = value.slice(separator + 1)
+  return sameValue(signed, signature(setup.config, 'organization', organizationId)) ? organizationId : null
 }
 
 export async function setSelectedOrganizationId(organizationId: string): Promise<void> {
   const setup = getDashboardSetup()
-  if (!setup.configured) throw new Error('Dashboard is not configured')
+  if (!setup.configured || !setup.config.adminToken) throw new Error('Host dashboard required')
   ;(await cookies()).set(
     ORGANIZATION_COOKIE_NAME,
-    `${organizationId}.${organizationSignature(organizationId, setup.config.accessToken)}`,
+    `${organizationId}.${signature(setup.config, 'organization', organizationId)}`,
     { httpOnly: true, sameSite: 'strict', secure: process.env.NODE_ENV === 'production', path: '/', maxAge: 60 * 60 * 12 },
   )
 }

@@ -22,7 +22,7 @@ import { parseWhatsAppWebhook, sendWhatsAppMessage, verifyWhatsAppSignature, wit
 import { openWhatsAppCredential, privateWhatsAppDestination, processWhatsAppEvent, recoverWhatsAppEvents } from '../src/services/whatsapp'
 import { processChannelEvent } from '../src/services/channels'
 import { createMemory } from '../src/services/memory'
-import { ensureEndUser } from '../src/services/users'
+import { connectEndUser } from '../src/services/users'
 import { createUserReminder, runReminderTick } from '../src/services/reminders'
 
 // Public callback comes first: later management routers use wildcard org auth.
@@ -226,7 +226,7 @@ describe('WhatsApp canonical chat and delivery', () => {
   it('keeps private customer memory and tools out of group replies', async () => {
     const fixture = await setup()
     const user = `whatsapp:${accountId}:${bsuid}`
-    await ensureEndUser(fixture.orgId, user)
+    await connectEndUser({ orgId: fixture.orgId, userId: user, provider: 'whatsapp', namespace: accountId, externalUserId: bsuid })
     const secret = 'PRIVATE_WHATSAPP_MEMORY_SENTINEL'
     await createMemory({ agentId: fixture.agentId, endUserId: user, fact: secret })
     const accepted = await deliver(fixture, 'group-turn', { group: 'api-managed-group', text: 'What do you remember about me?' })

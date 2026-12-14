@@ -56,11 +56,14 @@ export function verifyWhatsAppSignature(raw: Uint8Array, supplied: string | unde
 }
 
 const participantId = z.string().min(1).max(160)
+const phone = z.string().regex(/^\d{5,20}$/)
+const businessScopedUserId = z.string().regex(/^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$/)
+export const whatsappSenderSchema = z.union([phone, businessScopedUserId])
 const messageSchema = z.object({
   id: z.string().min(1).max(512),
   timestamp: z.string().regex(/^\d{1,12}$/),
-  from: z.string().regex(/^\d{5,20}$/).optional(),
-  from_user_id: z.string().regex(/^[A-Z]{2}\.(?:ENT\.)?[A-Za-z0-9]{1,128}$/).optional(),
+  from: phone.optional(),
+  from_user_id: businessScopedUserId.optional(),
   group_id: z.string().min(1).max(512).optional(),
   type: z.string().min(1).max(50),
   text: z.object({ body: z.string().min(1).max(20_000) }).optional(),
@@ -91,6 +94,7 @@ export const whatsappEventSchema = z.object({
   kind: z.literal('whatsapp_message'),
   messageId: z.string().min(1).max(512),
   senderId: participantId,
+  alternateSenderId: participantId.optional(),
   senderKind: z.enum(['phone', 'bsuid']),
   chatId: z.string().min(1).max(512),
   visibility: z.enum(['private', 'group']),
@@ -118,6 +122,7 @@ export function parseWhatsAppWebhook(raw: unknown, phoneNumberId: string, busine
       if (!senderId) continue
       const contact = value.contacts?.find(c => (message.from_user_id && c.user_id === message.from_user_id) || (message.from && c.wa_id === message.from))
       events.push({ kind: 'whatsapp_message', messageId: message.id, senderId,
+        ...(message.from_user_id && message.from ? { alternateSenderId: message.from } : {}),
         senderKind: message.from_user_id ? 'bsuid' : 'phone',
         chatId: message.group_id ?? senderId, visibility: message.group_id ? 'group' : 'private',
         text: message.type === 'text' ? message.text?.body ?? null : null,

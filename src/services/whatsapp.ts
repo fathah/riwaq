@@ -16,7 +16,7 @@ import {
 } from '../lib/whatsapp'
 import { conversationForChannel } from './channels'
 import { prepareChatTurn, runPrepared } from './chat'
-import { resolvePlatformUser } from './users'
+import { currentEventOwner, resolvePlatformIdentity } from './users'
 
 export class WhatsAppChannelError extends Error {
   constructor(message: string, public status = 400) { super(message) }
@@ -104,8 +104,47 @@ export async function recordWhatsAppWebhook(id: string, raw: Uint8Array, signatu
   if (!events.length) return 0
   const unique = [...new Map(events.map(event => [event.messageId, event])).values()]
   await db.transaction(async tx => {
-    await tx.insert(channelEvents).values(unique.map(event => ({ channelId: id, providerEventId: event.messageId, payload: event })))
+    const namespace = credential.businessAccountId
+    // A signed message may carry both a phone number and a business-scoped ID.
+    // Prefer an existing explicit phone link when no BSUID link exists. Never
+    // create a second link from this hint. Conflicting owners fail verification.
+    const paired = unique.flatMap(e => e.alternateSenderId ? [e.senderId, e.alternateSenderId] : [])
+    if (paired.length) {
+      const rows = await tx.select({ sender: endUserIdentities.externalUserId })
+        .from(endUserIdentities).where(and(eq(endUserIdentities.orgId, channel.orgId),
+          eq(endUserIdentities.provider, 'whatsapp'), eq(endUserIdentities.namespace, namespace),
+          inArray(endUserIdentities.externalUserId, paired)))
+      const linked = new Set(rows.map(r => r.sender))
+      for (const event of unique) {
+        if (!event.alternateSenderId || linked.has(event.senderId) || !linked.has(event.alternateSenderId)) continue
+        const phone = event.alternateSenderId
+        event.alternateSenderId = event.senderId
+        event.senderId = phone
+        event.senderKind = 'phone'
+        if (event.visibility === 'private') event.chatId = phone
+      }
+    }
+    const inserted = await tx.insert(channelEvents).values(unique.map(event => ({ channelId: id, providerEventId: event.messageId, payload: event })))
       .onConflictDoNothing({ target: [channelEvents.channelId, channelEvents.providerEventId] })
+      .returning({ id: channelEvents.id, messageId: channelEvents.providerEventId })
+    // Bind new messages only. Repeated webhook batches must never reassign an
+    // earlier delivery or recreate a deliberately disconnected identity.
+    const accepted = new Map(inserted.map(row => [row.messageId, row.id]))
+    const senders = new Map<string, { displayName: string | null; ids: string[] }>()
+    for (const event of unique) {
+      const eventId = accepted.get(event.messageId)
+      if (!eventId) continue
+      const sender = senders.get(event.senderId) ?? { displayName: event.displayName, ids: [] }
+      sender.ids.push(eventId)
+      senders.set(event.senderId, sender)
+    }
+    // Acquire per-sender locks in a consistent order across overlapping batches.
+    for (const senderId of [...senders.keys()].sort()) {
+      const sender = senders.get(senderId)!
+      const link = await resolvePlatformIdentity(tx, { orgId: channel.orgId, provider: 'whatsapp', namespace,
+        externalUserId: senderId, fallbackUserId: `whatsapp:${namespace}:${senderId}`, displayName: sender.displayName })
+      await tx.update(channelEvents).set({ senderIdentityId: link.id }).where(inArray(channelEvents.id, sender.ids))
+    }
     await tx.update(agentChannels).set({ lastReceivedAt: new Date(), updatedAt: new Date() }).where(eq(agentChannels.id, id))
   })
   const pending = await db.select({ id: channelEvents.id }).from(channelEvents)
@@ -138,15 +177,23 @@ export async function processWhatsAppEvent(eventId: string): Promise<void> {
     const event = whatsappEventSchema.parse(row.event.payload)
     const credential = openWhatsAppCredential(row.channel)
     if (event.visibility === 'group' && !credential.groupsEnabled) throw new WhatsAppChannelError('WhatsApp group support is disabled', 409)
+    const owner = () => currentEventOwner({ eventId, channelId: row.channel.id, orgId: row.agent.orgId,
+      provider: 'whatsapp', namespace: credential.businessAccountId, externalUserId: event.senderId,
+      alternateSenderId: event.alternateSenderId })
+    const skipUnlinkedEvent = async () => {
+      await sql`UPDATE channel_events SET status = 'processed', processed_at = now(),
+        last_error = 'Delivery skipped because the original sender link is unavailable.',
+        dispatch_lease_token = NULL, dispatch_lease_until = NULL
+        WHERE id = ${eventId} AND dispatch_lease_token = ${token} AND dispatch_lease_until > now()`
+    }
+    const endUserId = await owner()
+    if (!endUserId) return await skipUnlinkedEvent()
     let answer = row.event.responseText
     if (!answer) {
       if (!event.text) answer = 'I can currently respond to text messages. Please send your request as text.'
       else {
         const rate = await checkRateLimit(`org:${row.agent.orgId}`, env.RATE_LIMIT_PER_ORG, env.RATE_LIMIT_WINDOW_SECONDS)
         if (!rate.allowed) throw new WhatsAppChannelError(`Organization rate limit exceeded; retry in ${rate.retryAfter}s`, 429)
-        const namespace = credential.businessAccountId
-        const endUserId = await resolvePlatformUser({ orgId: row.agent.orgId, provider: 'whatsapp', namespace,
-          externalUserId: event.senderId, fallbackUserId: `whatsapp:${namespace}:${event.senderId}`, displayName: event.displayName })
         const reset = event.visibility === 'private' && event.text.trim().toLowerCase() === '/new'
         const conversationId = await conversationForChannel({ channelId: row.channel.id, agentId: row.agent.id,
           externalChatId: event.chatId, externalUserId: event.visibility === 'group' ? `group:${event.senderId}` : event.senderId,
@@ -162,9 +209,10 @@ export async function processWhatsAppEvent(eventId: string): Promise<void> {
     }
     const [fresh] = await db.select({ sentPartCount: channelEvents.sentPartCount }).from(channelEvents).where(eq(channelEvents.id, eventId)).limit(1)
     const parts = splitWhatsAppText(answer)
-    const template = event.visibility === 'private' && !withinWhatsAppWindow(await latestPrivateWhatsAppTimestamp(row.channel.id, event.senderId))
+    const template = event.visibility === 'private' && !withinWhatsAppWindow((await latestPrivateWhatsAppEvent(row.channel.id, event.senderId))?.timestamp ?? null)
     for (let index = fresh?.sentPartCount ?? 0; index < parts.length; index++) {
       await assertLease()
+      if (await owner() !== endUserId) return await skipUnlinkedEvent()
       await sendWhatsAppMessage(row.channel.externalId, credential, event, parts[index]!, template)
       const saved = await sql`UPDATE channel_events SET sent_part_count = ${index + 1}
         WHERE id = ${eventId} AND dispatch_lease_token = ${token} AND dispatch_lease_until > now() RETURNING id`
@@ -184,36 +232,41 @@ export async function processWhatsAppEvent(eventId: string): Promise<void> {
 }
 
 type PrivateScope = { orgId: string; agentId: string; endUserId?: string | null; dueAt?: Date; recurrence?: string | null }
-async function latestPrivateWhatsAppTimestamp(channelId: string, senderId: string): Promise<string | null> {
-  const [recent] = await sql<{ timestamp: string | null }[]>`SELECT payload->>'timestamp' AS timestamp FROM channel_events
+async function latestPrivateWhatsAppEvent(channelId: string, senderId: string) {
+  const [recent] = await sql<{ id: string; timestamp: string; alternate: string | null }[]>`
+    SELECT id, payload->>'timestamp' AS timestamp, payload->>'alternateSenderId' AS alternate FROM channel_events
     WHERE channel_id = ${channelId} AND payload->>'kind' = 'whatsapp_message'
       AND payload->>'visibility' = 'private' AND payload->>'senderId' = ${senderId} AND payload->>'timestamp' ~ '^[0-9]{1,12}$'
-    ORDER BY (payload->>'timestamp')::numeric DESC LIMIT 1`
-  return recent?.timestamp ?? null
+    ORDER BY (payload->>'timestamp')::numeric DESC, created_at DESC LIMIT 1`
+  return recent
 }
 
 export async function privateWhatsAppDestination(scope: PrivateScope) {
   if (!scope.endUserId) return null
   // A session can survive unlinking or reassignment. Require a live link in the
   // connected business account as well as a private chat with this agent.
-  const sessions = await db.select({ channel: agentChannels, chatId: channelSessions.externalChatId,
-    senderId: channelSessions.externalUserId, namespace: endUserIdentities.namespace })
-    .from(agentChannels).innerJoin(channelSessions, eq(channelSessions.channelId, agentChannels.id))
-    .innerJoin(conversations, and(eq(conversations.id, channelSessions.conversationId), eq(conversations.agentId, agentChannels.agentId)))
-    .innerJoin(endUserIdentities, and(eq(endUserIdentities.orgId, agentChannels.orgId), eq(endUserIdentities.provider, 'whatsapp'),
-      eq(endUserIdentities.endUserId, scope.endUserId), eq(endUserIdentities.externalUserId, channelSessions.externalUserId)))
+  const [channel] = await db.select().from(agentChannels)
     .where(and(eq(agentChannels.orgId, scope.orgId), eq(agentChannels.agentId, scope.agentId), eq(agentChannels.provider, 'whatsapp'),
-      eq(agentChannels.status, 'active'), eq(conversations.endUserId, scope.endUserId), eq(conversations.visibility, 'private')))
-    .orderBy(desc(channelSessions.updatedAt)).limit(10)
-  for (const session of sessions) {
-    if (session.chatId !== session.senderId) continue
-    const credential = openWhatsAppCredential(session.channel)
-    if (session.namespace !== credential.businessAccountId) continue
-    const timestamp = await latestPrivateWhatsAppTimestamp(session.channel.id, session.senderId)
-    const inWindow = !scope.recurrence && withinWhatsAppWindow(timestamp, scope.dueAt ?? new Date())
+      eq(agentChannels.status, 'active'))).limit(1)
+  if (!channel) return null
+  const credential = openWhatsAppCredential(channel)
+  const namespace = credential.businessAccountId
+  const sessions = await db.select({ senderId: channelSessions.externalUserId }).from(channelSessions)
+    .innerJoin(conversations, and(eq(conversations.id, channelSessions.conversationId), eq(conversations.agentId, scope.agentId)))
+    .innerJoin(endUserIdentities, and(eq(endUserIdentities.orgId, scope.orgId), eq(endUserIdentities.provider, 'whatsapp'),
+      eq(endUserIdentities.namespace, namespace), eq(endUserIdentities.endUserId, scope.endUserId),
+      eq(endUserIdentities.externalUserId, channelSessions.externalUserId)))
+    .where(and(eq(channelSessions.channelId, channel.id), eq(channelSessions.externalChatId, channelSessions.externalUserId),
+      eq(conversations.endUserId, scope.endUserId), eq(conversations.visibility, 'private')))
+    .orderBy(desc(channelSessions.updatedAt))
+  for (const { senderId } of sessions) {
+    const latest = await latestPrivateWhatsAppEvent(channel.id, senderId)
+    if (!latest || await currentEventOwner({ eventId: latest.id, channelId: channel.id, orgId: scope.orgId,
+      provider: 'whatsapp', namespace, externalUserId: senderId, alternateSenderId: latest.alternate ?? undefined }) !== scope.endUserId) continue
+    const inWindow = !scope.recurrence && withinWhatsAppWindow(latest.timestamp, scope.dueAt ?? new Date())
     if (!inWindow && !credential.reminderTemplateName) continue
-    return { phoneNumberId: session.channel.externalId, credential, chatId: session.chatId,
-      senderKind: /^[A-Z]{2}\./.test(session.senderId) ? 'bsuid' as const : 'phone' as const, template: !inWindow }
+    return { phoneNumberId: channel.externalId, credential, chatId: senderId,
+      senderKind: /^[A-Z]{2}\./.test(senderId) ? 'bsuid' as const : 'phone' as const, template: !inWindow }
   }
   return null
 }
