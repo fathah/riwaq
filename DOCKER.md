@@ -86,10 +86,11 @@ Replace every `change-me` value in `.env`. Keep this Git-ignored file private.
 Compose loads it directly into the API. The database and dashboard receive only their own settings.
 Compose sets the internal database and cache URLs and keeps the API on container port 3000.
 The five required secrets are enough to start a fresh Compose deployment. After signing in,
-open **System settings → Chat models** to select a provider and enter its key.
-Compose permits `api.openai.com,api.anthropic.com` for organization endpoints by default.
+open **System settings → AI connections**. Select **Configure chat**, enter the provider
+URL and key, then select **Next** to search the provider’s models. Save and test the connection.
+Use **Configure embeddings** before indexing data to choose a different embedding service.
+Compose permits `api.openai.com,api.anthropic.com,api.groq.com,openrouter.ai` by default.
 For other providers, set `LLM_ALLOWED_HOSTS` to the full list of approved hostnames.
-Set `OPENAI_BASE_URL` before saving a system key for an OpenAI-compatible service.
 
 ### Domains and ports
 

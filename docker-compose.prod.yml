@@ -49,7 +49,7 @@ services:
       SECRET_ENCRYPTION_KEY: ${SECRET_ENCRYPTION_KEY:?set SECRET_ENCRYPTION_KEY}
       END_USER_SIGNING_SECRET: ${END_USER_SIGNING_SECRET:?set END_USER_SIGNING_SECRET}
       ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN}
-      LLM_ALLOWED_HOSTS: ${LLM_ALLOWED_HOSTS-api.openai.com,api.anthropic.com}
+      LLM_ALLOWED_HOSTS: ${LLM_ALLOWED_HOSTS-api.openai.com,api.anthropic.com,api.groq.com,openrouter.ai}
     ports:
       - "${API_PORT:-3000}:3000"
     # Runs the image's default CMD (non-root, prod deps) — no source mount, no watch.

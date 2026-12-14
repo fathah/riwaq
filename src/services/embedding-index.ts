@@ -73,6 +73,12 @@ export async function rebuildCloudflareIndex(sql: Sql, encode = cloudflareEmbed)
       WHERE completed_at IS NULL AND payload ? 'questionEmbedding'`
     await tx`INSERT INTO embedding_index_state (model, dimensions) VALUES (${CLOUDFLARE_MODEL}, ${EMBEDDING_DIM})
       ON CONFLICT (singleton) DO UPDATE SET model = excluded.model, dimensions = excluded.dimensions`
+    // A saved provider would otherwise override the CLI's deployment setting
+    // after restart. The old API key stays bound to its original destination.
+    await tx`UPDATE system_settings SET revision = revision + 1,
+      overrides = overrides - 'EMBEDDINGS_PROVIDER' - 'EMBEDDINGS_BASE_URL' - 'EMBEDDINGS_MODEL'
+      WHERE overrides ?| ARRAY['EMBEDDINGS_PROVIDER','EMBEDDINGS_BASE_URL','EMBEDDINGS_MODEL']
+        AND overrides->>'EMBEDDINGS_PROVIDER' IS DISTINCT FROM 'cloudflare'`
     return count
   })
 }

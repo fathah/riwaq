@@ -8,9 +8,11 @@ it('rebuilds the index atomically in tenant-specific batches and protects it fro
   const provider = env.EMBEDDINGS_PROVIDER
   try {
     // Temporary tables shadow the shared test database on this connection only.
-    for (const table of ['organizations','agents','knowledge_bases','messages','conversations','chunks','memories','learned_answers','topics','question_logs','learning_jobs','embedding_index_state']) {
+    for (const table of ['organizations','agents','knowledge_bases','messages','conversations','chunks','memories','learned_answers','topics','question_logs','learning_jobs','embedding_index_state','system_settings']) {
       await db`CREATE TEMP TABLE ${db(table)} (LIKE public.${db(table)} INCLUDING DEFAULTS INCLUDING INDEXES)`
     }
+    await db`INSERT INTO system_settings (overrides) VALUES
+      ('{"EMBEDDINGS_PROVIDER":"openai","EMBEDDINGS_MODEL":"old","LLM_DEFAULT_MODEL":"keep"}')`
     for (const name of ['first', 'second']) {
       const [org] = await db`INSERT INTO organizations (name, api_key_hash) VALUES (${name}, ${name}) RETURNING id`
       await db`INSERT INTO memories (org_id, fact, end_user_id, embedding)
@@ -46,6 +48,10 @@ it('rebuilds the index atomically in tenant-specific batches and protects it fro
     expect(await db`SELECT id FROM topics WHERE centroid = '[0,1,0,0,0,0,0,0]'`).toHaveLength(1)
     expect(await db`SELECT message_id FROM learning_jobs WHERE payload ? 'questionEmbedding'`).toHaveLength(0)
     expect(await db`SELECT id FROM memories WHERE embedding = '[0,1,0,0,0,0,0,0]'`).toHaveLength(2)
+    expect(await db`SELECT revision, overrides FROM system_settings`).toMatchObject([
+      { revision: 1, overrides: { LLM_DEFAULT_MODEL: 'keep' } },
+    ])
+    expect((await db`SELECT overrides FROM system_settings`)[0]?.overrides).not.toHaveProperty('EMBEDDINGS_PROVIDER')
     await checkEmbeddingIndex(db)
     env.EMBEDDINGS_PROVIDER = 'local'
     await expect(checkEmbeddingIndex(db)).rejects.toThrow('does not match')

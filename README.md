@@ -218,15 +218,22 @@ Search by name or ID, filter by model provider, or sort by name or creation date
 The dashboard uses `GET /admin/organization-directory` for server-side pagination.
 The original `GET /admin/organizations` still returns the full array.
 
-**System settings** lets host administrators manage chat providers and keys, organization
+**System settings** lets host administrators manage chat and embedding providers, organization
 quotas, retrieval, memory, agent tools, messaging, reminders, workflows and request limits.
 Save each section separately. **Reset** followed by **Save changes** removes an override
 and restores its environment value or built-in default. Other API replicas and pollers
 check for changes every five seconds. A tool or worker disabled at startup stays disabled
 on that server.
 
-Chat keys require `SECRET_ENCRYPTION_KEY`. Riwaq encrypts saved keys and never sends them
-back to the browser. Configure the host endpoint, provider allowlist, embedding index,
+**AI connections → Configure chat** supports OpenAI-compatible and Anthropic-compatible
+APIs. Choose a base URL (presets include OpenAI, Groq and OpenRouter) and enter a key.
+**Next** loads model IDs from the provider for search and selection. You can enter an ID
+manually if the catalog is unavailable. **Save changes** activates the model.
+`POST /admin/system/models` takes `provider`, `baseUrl` and optionally `apiKey` without
+saving anything. A saved key is reused only for the same provider and endpoint.
+
+Provider keys require `SECRET_ENCRYPTION_KEY`. Riwaq encrypts saved keys and never sends them
+back to the browser. Configure the provider allowlist, embedding dimension,
 database connections and deployment credentials in the server environment. On upgrades,
 keep your existing secrets and embedding configuration.
 
@@ -387,6 +394,18 @@ access to a shared KB. Keep agent-specific documents in its private KB.
 
 ## Embeddings
 
+Open **System settings → AI connections → Configure embeddings**. Choose Local,
+OpenAI-compatible, Cloudflare Workers AI or Voyage AI. For OpenAI-compatible services
+enter the base URL, model ID and key. For Workers AI enter the account ID and token.
+Dashboard URLs require public HTTPS and must pass the deployment allowlist.
+Save and use **Test embeddings** to check the returned vector.
+
+Choose the provider before sending traffic. Wait for all replicas to refresh before
+indexing. Stored vectors or pending indexing and learning jobs lock the provider,
+model and base URL. Credentials can still be rotated. Changing providers on an
+empty installation clears the previous embedding overrides. The database dimension
+is always read-only.
+
 Pluggable, with an **offline fallback** so it runs with no API key:
 
 | Provider | Set `EMBEDDINGS_PROVIDER` | Needs | Default model (dim) |
@@ -418,7 +437,7 @@ Leave `OPENAI_BASE_URL` for chat. Cloudflare embeddings ignore
 `EMBEDDINGS_BASE_URL` and `EMBEDDINGS_API_KEY`.
 Riwaq takes the first `EMBEDDING_DIM` components of
 the model output and normalizes the result. Supported sizes are 32–1024.
-For a new database, set `EMBEDDINGS_PROVIDER=cloudflare` before starting.
+For a new database, select Workers AI in the dashboard or set `EMBEDDINGS_PROVIDER=cloudflare` before starting.
 
 For an existing database, keep its current dimension. Equal vector sizes
 do not make two embedding models compatible. To switch the entire deployment
@@ -427,7 +446,8 @@ once you have permission to send data to Cloudflare, follow these steps.
 1. Stop the API and all workers, drain queued work, and back up the database.
 2. Run `npm run migrate` and then `npm run embeddings:cloudflare -- --apply`.
    This sends each organization's chunks, memory facts, questions and any unlinked topic labels in separate batches to Cloudflare.
-   It recomputes topic centroids and replaces the stored vectors in one transaction.
+   It recomputes topic centroids, replaces the stored vectors and clears conflicting
+   dashboard provider, model and base URL overrides in one transaction.
    Provider failures roll back database changes. Provider usage still applies.
 3. After success, set `EMBEDDINGS_PROVIDER=cloudflare` and restart. Run
    **Test connections** in System settings. To revert, restore the backup

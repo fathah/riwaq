@@ -37,6 +37,8 @@ export function ChatSetup({ settings, currentModel }: { settings: SystemSettings
   const configured = apiField.configured && sameUrl
   const matches = models?.filter(id => id.toLowerCase().includes(model.trim().toLowerCase()))
 
+  const incomplete = !model.trim() || (!!matches?.length && !matches.includes(model.trim()))
+
   function next() {
     setError('')
     start(async () => {
@@ -73,7 +75,7 @@ export function ChatSetup({ settings, currentModel }: { settings: SystemSettings
   return (
     <form className="modal-form chat-setup" onSubmit={e => {
       e.preventDefault()
-      if (pending) return
+      if (pending || (models && incomplete)) return
       if (models || reset) save(e.currentTarget.closest('dialog'))
       else next()
     }}>
@@ -124,7 +126,7 @@ export function ChatSetup({ settings, currentModel }: { settings: SystemSettings
           : fields.some(f => f.overridden) && <button type="button" className="button button-secondary" disabled={pending}
             onClick={() => setReset(true)}>Reset defaults</button>}
         <button type="submit" className="button button-primary"
-          disabled={pending || (!reset && (models ? !model.trim() : !configured && !apiKey.trim()))}>
+          disabled={pending || (!reset && (models ? incomplete : !configured && !apiKey.trim()))}>
           {models || reset ? pending ? 'Saving…' : reset ? 'Reset chat settings' : 'Save changes'
             : pending ? 'Loading models…' : <>Next <Icon name="arrowRight" /></>}
         </button>

@@ -255,7 +255,7 @@ pre { overflow-x: auto; margin: 0; border: 1px solid #25362e; border-radius: 11p
 .system-header form { margin-left: auto; }
 .system-main { padding-block: 12px 60px; }
 .system-main .agent-detail-card dd { white-space: normal; overflow-wrap: anywhere; }
-.ai-checks { margin-top: 22px; }
+.ai-checks { margin: 0 0 22px; }
 .ai-checks > header { flex-wrap: wrap; gap: 12px; }
 .ai-check-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .ai-check-actions .button { flex: 1 0 auto; }
@@ -1045,7 +1045,6 @@ body:has(.playground-panel.is-focused) { overflow: hidden; }
 .system-field > div button { font-size: var(--text-caption); cursor: pointer; color: var(--muted); background: transparent; border: none; padding: 0; text-decoration: underline; text-underline-offset: 3px; }
 .system-field input, .system-field select, .system-reset { font-size: var(--text-control); height: 42px; padding-block: 8px; }
 .system-field select { padding-right: 32px; }
-.embedding-note { margin: 0; color: var(--muted); font-size: var(--text-small); }
 .system-field :is(input, select):disabled { opacity: 1; color: var(--muted); background-color: var(--soft); }
 .system-field:has(#EMBEDDINGS_MODEL:disabled) { grid-column: 1 / -1; }
 .system-field .capability-switch { margin: -1px 0 -1px -4px; }
@@ -1064,12 +1063,11 @@ body:has(.playground-panel.is-focused) { overflow: hidden; }
   .system-editor fieldset { grid-template-columns: minmax(0, 1fr); gap: 16px; }
 }
 
-.ai-checks { margin: 0 0 22px; }
 .check-results > div { display: flex; flex-direction: column; align-items: stretch; }
 .check-results .button { min-height: 34px; padding: 7px 12px; align-self: flex-start; font-size: var(--text-small); margin-top: auto; }
 .check-results .check-model:last-of-type, .check-results .check-detail { margin-bottom: 16px; }
 .system-editor.embedding-editor { display: block; border: 0; }
-.chat-setup .modal-actions .button-primary { margin-left: auto; }
+.chat-setup .modal-actions .button-primary { margin-inline-start: auto; }
 .chat-setup small { overflow-wrap: anywhere; font-weight: 400; }
 .model-choices { display: grid; max-height: min(34dvh, 280px); overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
 .model-choices button { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: white; color: var(--ink); text-align: left; cursor: pointer; border: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; overflow-wrap: anywhere; font-size: var(--text-small); }
