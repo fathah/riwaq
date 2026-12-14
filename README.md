@@ -165,14 +165,14 @@ The optional Next.js management console is available at `http://localhost:3001`.
 Set a strong `RIWAQ_DASHBOARD_TOKEN` and the API's `ADMIN_TOKEN` to create your
 first business in **Organizations**. The host console can manage every business.
 
-For a production-style deployment using the published
-`ghcr.io/fathah/riwaq:latest` image:
+For production, use a separate deployment directory with `docker-compose.prod.yml`
+and `.env.production.example`. Compose reads `.env` and pulls the published images.
 
 ```bash
-cp .env.production.example .env.production
+cp -n .env.production.example .env
 # Replace every change-me value, then:
-docker compose --env-file .env.production -f docker-compose.prod.yml pull
-docker compose --env-file .env.production -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d
 curl http://localhost:3000/ready
 ```
 

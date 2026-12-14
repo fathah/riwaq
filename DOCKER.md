@@ -71,26 +71,28 @@ docker compose down --volumes
 
 ## Run the published production image with Compose
 
-Create the production environment file:
+In the deployment directory, create `.env` beside `docker-compose.prod.yml`. If you already have a production environment file, use it as `.env` and keep your existing credentials.
 
 ```bash
-cp .env.production.example .env.production
+cp -n .env.production.example .env
 openssl rand -base64 32  # use for SECRET_ENCRYPTION_KEY
 openssl rand -base64 32  # use a different value for END_USER_SIGNING_SECRET
 openssl rand -hex 32     # use for ADMIN_TOKEN
 openssl rand -hex 32     # use a different value for RIWAQ_DASHBOARD_TOKEN
 ```
 
-Replace every `change-me` value in `.env.production`. Keep this file secret; it is
-ignored by Git. `LLM_ALLOWED_HOSTS` must include every LLM hostname that organizations
+Replace every `change-me` value in `.env`. Keep this Git-ignored file private.
+Compose loads it directly into the API. The database and dashboard receive only their own settings.
+Compose sets the internal database and cache URLs and keeps the API on container port 3000.
+Use `API_PORT` and `WEB_PORT` for host ports. `LLM_ALLOWED_HOSTS` must include every LLM hostname that organizations
 are allowed to use.
 
 Pull and start the stack:
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.prod.yml pull
-docker compose --env-file .env.production -f docker-compose.prod.yml up -d
-docker compose --env-file .env.production -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml pull
+docker compose -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml ps
 curl http://localhost:3000/ready
 ```
 
@@ -111,24 +113,24 @@ See [organization setup](docs/organization-customers.md). Recreate a web service
 changing its configuration.
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.prod.yml up -d --force-recreate web
+docker compose -f docker-compose.prod.yml up -d --force-recreate web
 ```
 
 View logs:
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.prod.yml logs -f api web
+docker compose -f docker-compose.prod.yml logs -f api web
 ```
 
 Upgrade to the newest release image:
 
 ```bash
-docker compose --env-file .env.production -f docker-compose.prod.yml pull api web
-docker compose --env-file .env.production -f docker-compose.prod.yml up -d
+docker compose -f docker-compose.prod.yml pull api web
+docker compose -f docker-compose.prod.yml up -d
 ```
 
 For a repeatable deployment, set both `RIWAQ_IMAGE` and `RIWAQ_WEB_IMAGE` in
-`.env.production` to matching immutable `release-<sha>` tags instead of `latest`.
+`.env` to matching immutable `release-<sha>` tags instead of `latest`.
 
 ## Run only the API image with Docker
 
@@ -141,7 +143,7 @@ docker pull ghcr.io/fathah/riwaq:latest
 docker run -d \
   --name riwaq \
   --restart unless-stopped \
-  --env-file .env.production \
+  --env-file .env \
   -p 3000:3000 \
   ghcr.io/fathah/riwaq:latest
 ```
@@ -192,11 +194,11 @@ To publish a release, merge or push the desired commit to `release`, then verify
 
 ```bash
 # Validate the production Compose file without starting containers.
-docker compose --env-file .env.production -f docker-compose.prod.yml config --quiet
+docker compose -f docker-compose.prod.yml config --quiet
 
 # Show running service health.
-docker compose --env-file .env.production -f docker-compose.prod.yml ps
+docker compose -f docker-compose.prod.yml ps
 
 # Inspect application logs.
-docker compose --env-file .env.production -f docker-compose.prod.yml logs --tail=100 api web
+docker compose -f docker-compose.prod.yml logs --tail=100 api web
 ```
