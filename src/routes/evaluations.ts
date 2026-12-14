@@ -58,6 +58,8 @@ evaluationsRoute.post(runs, async (c) => {
   const setId = c.req.param('setId')
   const set = agent && isUuid(setId) ? await getEvaluationSet(agent.id, setId) : undefined
   if (!agent || !set) return c.json({ error: 'evaluation set not found' }, 404)
+  if (agent.disabledCapabilities.includes('search_knowledge'))
+    return c.json({ error: 'Enable Search knowledge for this agent before running an evaluation.' }, 403)
   if (!confirmation.safeParse(await c.req.json().catch(() => null)).success)
     return c.json({ error: 'Set confirmUsage to true to authorize usage for this run.' }, 400)
   return c.json(await runEvaluation(agent, set, c.req.raw.signal), 201)

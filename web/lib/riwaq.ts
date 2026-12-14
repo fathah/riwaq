@@ -51,7 +51,7 @@ export type AgentDetail = Agent & {
 
 export type AgentCapabilities = {
   enabled: boolean
-  tools: Array<{ name: string; description: string }>
+  tools: Array<{ name: string; description: string; enabled: boolean }>
 }
 
 export type AgentChannel = {
@@ -422,7 +422,13 @@ export function getAgent(agentId: string) {
 }
 
 export function getAgentCapabilities(agentId: string) {
-  return request<AgentCapabilities>(`/agents/${encodeURIComponent(agentId)}/capabilities`)
+  return request<AgentCapabilities>(`/agents/${encodeURIComponent(agentId)}/capabilities?includeDisabled=true`)
+}
+
+export function updateAgentCapability(agentId: string, name: string, enabled: boolean) {
+  return request<AgentCapabilities>(`/agents/${encodeURIComponent(agentId)}/capabilities`, {
+    method: 'PATCH', body: JSON.stringify({ name, enabled }),
+  })
 }
 
 export function getChannels() {

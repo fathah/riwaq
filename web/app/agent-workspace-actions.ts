@@ -3,7 +3,7 @@
 import { revalidatePath } from 'next/cache'
 import { requireDashboardSession } from '../lib/auth'
 import {
-  matchesWorkspace, approveLearnedAnswer, cancelReminder, createReminder, getReminderDeliveries,
+  matchesWorkspace, updateAgentCapability, approveLearnedAnswer, cancelReminder, createReminder, getReminderDeliveries,
   rejectLearnedAnswer, retryLearnedAnswer, retryReminder,
 } from '../lib/riwaq'
 import type { CreateReminderInput, ReminderDelivery } from '../lib/riwaq'
@@ -16,6 +16,21 @@ function errorMessage(error: unknown): string {
 
 function validId(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)
+}
+
+export async function setCapabilityAction(
+  workspaceId: string, agentId: string, name: string, enabled: boolean,
+): Promise<ActionResult> {
+  await requireDashboardSession()
+  if (!await matchesWorkspace(workspaceId)) return { error: 'Workspace changed. Reopen the intended organization.' }
+  if (!validId(agentId) || typeof name !== 'string' || typeof enabled !== 'boolean') return { error: 'Invalid capability change.' }
+  try {
+    await updateAgentCapability(agentId, name, enabled)
+  } catch (error) {
+    return { error: errorMessage(error) }
+  }
+  revalidatePath(`/agents/${agentId}/capabilities`)
+  return {}
 }
 
 export async function reviewLearnedAnswerAction(

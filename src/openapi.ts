@@ -167,8 +167,11 @@ export const openApiDocument = {
       AgentCapabilities: {
         type: 'object', required: ['enabled', 'tools'],
         properties: {
-          enabled: { type: 'boolean' },
-          tools: { type: 'array', items: { type: 'object', required: ['name', 'description'], properties: { name: { type: 'string' }, description: { type: 'string' } } } },
+          enabled: { type: 'boolean', description: 'Whether the server allows agent tools.' },
+          tools: { type: 'array', items: {
+            type: 'object', required: ['name', 'description', 'enabled'],
+            properties: { name: { type: 'string' }, description: { type: 'string' }, enabled: { type: 'boolean' } },
+          } },
         },
       },
       NativeChatResult: {
@@ -804,7 +807,28 @@ export const openApiDocument = {
     },
 
     '/agents/{id}/capabilities': {
-      get: { tags: ['Agents'], summary: 'List enabled built-in tool capabilities for an agent', security: [{ orgApiKey: [] }], parameters: [agentIdParam], responses: { '200': { description: 'Capabilities', content: { 'application/json': { schema: { $ref: '#/components/schemas/AgentCapabilities' } } } }, '404': { description: 'Agent not found' } } },
+      get: {
+        tags: ['Agents'], summary: 'List built-in capabilities enabled for an agent', security: [{ orgApiKey: [] }],
+        parameters: [agentIdParam, { in: 'query', name: 'includeDisabled', schema: { type: 'boolean', default: false } }],
+        responses: {
+          '200': { description: 'Capabilities', content: { 'application/json': { schema: { $ref: '#/components/schemas/AgentCapabilities' } } } },
+          '404': { description: 'Agent not found' },
+        },
+      },
+      patch: {
+        tags: ['Agents'], summary: 'Enable or disable one built-in capability for an agent', security: [{ orgApiKey: [] }],
+        parameters: [agentIdParam],
+        requestBody: { required: true, content: { 'application/json': { schema: {
+          type: 'object', additionalProperties: false, required: ['name', 'enabled'],
+          properties: { name: { type: 'string', example: 'create_reminder' }, enabled: { type: 'boolean' } },
+        } } } },
+        responses: {
+          '200': { description: 'All capabilities including disabled tools', content: { 'application/json': { schema: { $ref: '#/components/schemas/AgentCapabilities' } } } },
+          '400': { description: 'Invalid capability name or setting' },
+          '403': { description: 'Operator access required or server tools disabled' },
+          '404': { description: 'Agent not found' },
+        },
+      },
     },
 
     // --- Chat ---

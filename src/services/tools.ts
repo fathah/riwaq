@@ -2,6 +2,8 @@ import { createHash } from 'node:crypto'
 import { and, desc, eq, or, sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { db } from '../db/client'
+import { getDisabledCapabilities } from '../db/guards'
+import { env } from '../env'
 import { memories } from '../db/schema'
 import { embedOne } from '../lib/embeddings'
 import type { ToolCall, ToolDefinition } from '../lib/llm'
@@ -69,7 +71,10 @@ export function toolsForVisibility(visibility: 'private' | 'group' = 'private', 
 }
 
 export async function toolsForContext(ctx: ToolContext): Promise<ToolDefinition[]> {
-  return [...toolsForVisibility(ctx.visibility,ctx.execution),...await apiToolDefinitions(ctx)]
+  if (!env.AGENT_TOOLS_ENABLED) return []
+  const disabled = await getDisabledCapabilities(ctx)
+  const builtins = toolsForVisibility(ctx.visibility, ctx.execution).filter(tool => !disabled.has(tool.name))
+  return [...builtins, ...await apiToolDefinitions(ctx)]
 }
 
 const shortText = z.string().trim().min(1).max(500)
@@ -86,7 +91,11 @@ export async function executeTool(ctx: ToolContext, call: ToolCall): Promise<Too
   let memoryRevision: number | undefined
   let nextOffset: number | null | undefined
   try {
-    if (!call.name.startsWith('api_') && !toolsForVisibility(ctx.visibility,ctx.execution).some(tool => tool.name === call.name)) throw new Error('Unknown or disabled tool')
+    if (!env.AGENT_TOOLS_ENABLED) throw new Error('Unknown or disabled tool')
+    if (!call.name.startsWith('api_') && (
+      !toolsForVisibility(ctx.visibility, ctx.execution).some(tool => tool.name === call.name)
+      || (await getDisabledCapabilities(ctx)).has(call.name)
+    )) throw new Error('Unknown or disabled tool')
     if (call.arguments.length > 16_000) throw new Error('Tool arguments are too large')
     const args: unknown = JSON.parse(call.arguments)
     if (call.name.startsWith('api_')) return await executeApiTool(ctx,call.name,args)

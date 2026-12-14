@@ -760,10 +760,25 @@ pre {
 .agent-workspace-nav a[aria-current="page"] { color: white; background: var(--ink); }
 .agent-capabilities { container-type: inline-size; }
 .agent-capability-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 0; padding: 0; list-style: none; }
-.agent-capability-grid li { display: flex; align-items: flex-start; gap: 12px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 16px; overflow-wrap: anywhere; }
-.agent-capability-grid li > span { display: grid; flex: none; width: 36px; height: 36px; place-items: center; border-radius: 9px; background: var(--soft); }
+.agent-capability-grid li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; grid-template-rows: auto 1fr; align-items: start; column-gap: 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); padding: 16px; overflow-wrap: anywhere; }
+.agent-capability-grid li > span { display: grid; grid-row: 1 / 3; width: 36px; height: 36px; place-items: center; border-radius: 9px; background: var(--soft); }
 .agent-capability-grid h3 { margin: 0; font-size: var(--text-body); line-height: 1.4; }
-.agent-capability-grid p { margin: 0; color: var(--muted); font-size: var(--text-small); line-height: 1.4; }
+.agent-capability-grid p { grid-column: 2 / -1; margin: 0; color: var(--muted); font-size: var(--text-small); line-height: 1.4; }
+.capability-switch {
+  display: flex; align-items: center; justify-content: center;
+  width: 44px; height: 44px; margin: -11px -6px -11px 0; padding: 0;
+  border: 0; border-radius: 10px; background: transparent; cursor: pointer;
+}
+.capability-switch span { width: 36px; height: 21px; padding: 3px; border-radius: 99px; background: #969696; }
+.capability-switch span::before { content: ''; display: block; width: 15px; height: 15px; border-radius: 50%; background: white; }
+.capability-switch[aria-checked="true"] span { background: var(--ink); }
+.capability-switch[aria-checked="true"] span::before { transform: translateX(15px); }
+.capability-switch:disabled { cursor: not-allowed; opacity: .55; }
+.capability-switch[aria-busy="true"] { cursor: progress; }
+@media (prefers-reduced-motion: no-preference) {
+  .capability-switch span { transition: background-color 150ms ease; }
+  .capability-switch span::before { transition: transform 150ms ease; }
+}
 @container (max-width: 840px) {
   .agent-capability-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }

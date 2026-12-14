@@ -63,6 +63,7 @@ export const evaluationPaths = {
       requestBody: { required: true, ...json(record({ confirmUsage: { const: true } })) },
       responses: {
         ...errors, '400': { description: 'Usage authorization required' }, '429': { description: 'Organization quota exhausted' },
+        '403': { description: 'Operator access required or knowledge search disabled for this agent' },
         '201': { description: 'Saved evaluation including any incomplete cases', ...json(run) },
       },
     },

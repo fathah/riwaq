@@ -67,7 +67,18 @@ The server supplies organization, agent, and user identity; the model cannot cho
 another user's scope. Writes require an explicit user request. Missing date, time,
 timezone, or cancellation target should trigger a clarification.
 
-`AGENT_TOOLS_ENABLED=1` enables these tools by default. `AGENT_MAX_TOOL_ROUNDS=4`
+All built-in capabilities start enabled for each agent. Open **Agents → select an agent → Capabilities**
+to change them. Each switch saves immediately. Setting `AGENT_TOOLS_ENABLED=0` blocks
+tool calls server-wide and locks the switches without changing saved preferences.
+
+Operators can list all switches with `GET /agents/:id/capabilities?includeDisabled=true`
+and send `{"name":"create_reminder","enabled":false}` to `PATCH /agents/:id/capabilities`
+to disable reminder creation for one agent. The server checks permissions on tool calls,
+including retries and scheduled runs. The corresponding switches also control automatic
+knowledge search, memory recall, memory updates and reminder extraction. Disabling a
+capability preserves existing data, reminders and schedules. Operators retain management access.
+
+`AGENT_MAX_TOOL_ROUNDS=4`
 bounds tool rounds (maximum 12 calls per turn), followed by a final model response.
 `GET /agents/:id/capabilities` lists the available tools. `actions` records successful
 and failed calls in the chat response. Private chats can learn recurring combinations
@@ -653,7 +664,8 @@ Webhook payload:
 | GET, DELETE | `/knowledge-bases/:kbId`               | look up metadata as an operator, or remove a customer collection |
 | DELETE | `/users/:userId/identities/:identityId`   | disconnect one platform mapping without deleting user state |
 | GET    | `/agents`                                 | list agents with `?search=`, `limit` and `offset`                                       |
-| GET    | `/agents/:id/capabilities` | enabled built-in tools and descriptions |
+| GET    | `/agents/:id/capabilities` | enabled built-in tools, or all with `?includeDisabled=true` |
+| PATCH  | `/agents/:id/capabilities` | change one built-in tool with `name` and `enabled` |
 | GET    | `/agents/:id`                             | agent + accessible private/shared KBs                                             |
 | POST   | `/knowledge-bases`                        | create a shared KB                                                                |
 | GET    | `/knowledge-bases`                        | list the org's KBs                                                                |

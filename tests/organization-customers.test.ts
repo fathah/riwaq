@@ -307,3 +307,76 @@ it('keeps host provider credentials on the host-selected endpoint', async () => 
   const b = await company('Other')
   expect((await resolveLlmConfig(b.id, { provider: 'openai', model: null })).apiKey).toBe('host-fixture')
 })
+
+it('defaults all capabilities on and restricts atomic changes to the owning operator and agent', async () => {
+  const a = await company('Capabilities')
+  const other = await company('Other business')
+  const support = await a.agent('Support')
+  const sibling = await a.agent('Sales')
+  const path = `/agents/${support.agent.id}/capabilities`
+  const all = path + '?includeDisabled=true'
+  const initial = await a.call('GET', all)
+  expect(initial.tools).toHaveLength(12)
+  expect(initial.tools.every((tool: { enabled: boolean }) => tool.enabled)).toBe(true)
+
+  const off = { name: 'current_time', enabled: false }
+  await api(a.token, 'PATCH', path, off, 403)
+  await other.call('PATCH', path, off, 404)
+  await other.call('GET', all, undefined, 404)
+  for (const invalid of [{ ...off, name: 'api_orders' }, { ...off, enabled: 'false' }, { ...off, agentId: sibling.agent.id }])
+    await a.call('PATCH', path, invalid, 400)
+  expect(await a.call('GET', all)).toEqual(initial)
+
+  await Promise.all([off, { ...off, name: 'search_knowledge' }].map(body => a.call('PATCH', path, body)))
+  await a.call('PATCH', path, off)
+  expect((await a.call('GET', path)).tools).toHaveLength(10)
+  expect((await a.call('GET', all)).tools.slice(0, 2)).toMatchObject([
+    { name: 'current_time', enabled: false }, { name: 'search_knowledge', enabled: false },
+  ])
+  expect(await a.call('GET', `/agents/${sibling.agent.id}/capabilities`)).toEqual(initial)
+  await a.call('PATCH', path, { ...off, enabled: true })
+  expect((await a.call('GET', path)).tools).toHaveLength(11)
+  const originalTools = env.AGENT_TOOLS_ENABLED
+  try {
+    env.AGENT_TOOLS_ENABLED = false
+    expect((await a.call('GET', path)).tools).toEqual([])
+    await a.call('PATCH', path, { name: 'search_knowledge', enabled: true }, 403)
+  } finally { env.AGENT_TOOLS_ENABLED = originalTools }
+  expect((await a.call('GET', path)).tools).toHaveLength(11)
+})
+
+it('blocks automatic recall and retrieval on the restricted agent while keeping the original data', async () => {
+  const a = await company('Private policies')
+  const { agent, privateKbId } = await a.agent('Support')
+  const path = `/agents/${agent.id}/capabilities`
+  await a.seed(privateKbId, 'Policy number WIDGET-401')
+  await a.call('POST', '/users/' + customer + '/memories', { fact: 'Prefers lavender' }, 201)
+  const turn = () => prepareChatTurn({ agent, endUserId: customer, message: 'What is my policy?' })
+  const before = await turn()
+  expect(before.system).toContain('Prefers lavender')
+  expect(before.system).toContain('WIDGET-401')
+  for (const name of ['search_knowledge', 'list_memories', 'remember_fact', 'create_reminder'])
+    await a.call('PATCH', path, { name, enabled: false })
+  const restricted = await turn()
+  expect(restricted.citations).toEqual([])
+  expect(restricted.system).not.toMatch(/lavender|WIDGET-401|Private policies shopper|search_knowledge|list_memories/)
+  await restricted.finalize('Done', 1, 1)
+  const [job] = await sql`SELECT payload FROM learning_jobs WHERE message_id=${restricted.messageId}`
+  expect(job!.payload).toMatchObject({ skipMemoryExtraction: true, skipReminderExtraction: true })
+  // A job queued before revocation must also respect the current switches.
+  const { processLearn } = await import('../src/services/learn')
+  const autoExtract = env.REMINDER_AUTO_EXTRACT
+  try {
+    env.REMINDER_AUTO_EXTRACT = true
+    provider.complete.mockClear()
+    await processLearn({
+      ...job!.payload, skipReminderExtraction: false, skipMemoryExtraction: false,
+      skipTopicClassification: true, timezone: 'UTC',
+    })
+    expect(provider.complete).not.toHaveBeenCalled()
+  } finally { env.REMINDER_AUTO_EXTRACT = autoExtract }
+  await a.call('PATCH', path, { name: 'list_memories', enabled: true })
+  expect((await turn()).system).toContain('Prefers lavender')
+  await a.call('PATCH', path, { name: 'search_knowledge', enabled: true })
+  expect((await turn()).system).toContain('WIDGET-401')
+})

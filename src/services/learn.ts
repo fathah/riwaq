@@ -1,3 +1,4 @@
+import { getDisabledCapabilities } from '../db/guards'
 import { logError } from '../lib/log-error'
 import { classifyQuestion } from './topics'
 import { extractAndStoreMemories } from './memory'
@@ -36,6 +37,8 @@ export type LearnPayload = {
  * durable worker (survives restarts) or in-process, depending on configuration.
  */
 export async function processLearn(p: LearnPayload): Promise<void> {
+  // Honor both the original turn's restrictions and any later revocations.
+  const disabled = await getDisabledCapabilities(p)
   const llm = await resolveLlmConfig(p.orgId, { provider: p.provider, model: p.model })
   const failures: unknown[] = []
   let inputTokens = 0
@@ -66,7 +69,7 @@ export async function processLearn(p: LearnPayload): Promise<void> {
   }
 
   try {
-    if (!p.skipMemoryExtraction && p.memoryRevision !== undefined) {
+    if (!disabled.has('remember_fact') && !p.skipMemoryExtraction && p.memoryRevision !== undefined) {
       if (!p.userMessageId) throw new Error('Missing memory source turn')
       await extractAndStoreMemories({
         agentId: p.agentId,
@@ -86,7 +89,7 @@ export async function processLearn(p: LearnPayload): Promise<void> {
 
   // Auto-create reminders from dated commitments the user mentioned (renewals,
   // deadlines…). Opt-in via env; isolated like the other learn steps.
-  if (env.REMINDER_AUTO_EXTRACT && !p.skipReminderExtraction) {
+  if (!disabled.has('create_reminder') && env.REMINDER_AUTO_EXTRACT && !p.skipReminderExtraction) {
     try {
       // Extraction resolves the persisted source time and freezes its plan, so
       // delayed jobs and legacy payload retries cannot move relative dates.

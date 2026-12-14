@@ -78,6 +78,7 @@ export async function searchChunks(
       .innerJoin(knowledgeBases, eq(knowledgeBases.id, chunks.knowledgeBaseId))
       .innerJoin(agents, and(eq(agents.id, agentId), eq(knowledgeBases.orgId, agents.orgId)))
       .where(and(
+        sql`NOT ('search_knowledge' = ANY(${agents.disabledCapabilities}))`,
         scopePredicate(agentId, scope),
         eq(documents.status, 'ready'),
         or(ne(documents.source, 'learned'), approvedPublication()),

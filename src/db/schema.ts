@@ -89,6 +89,7 @@ export const agents = pgTable('agents', {
     .references(() => organizations.id, { onDelete: 'cascade' }),
   name: text('name').notNull(),
   systemPrompt: text('system_prompt').notNull().default(''),
+  disabledCapabilities: text('disabled_capabilities').array().notNull().default([]),
   // Optional per-agent overrides of the org's LLM config. Null → inherit from org/.env.
   provider: text('provider'), // 'anthropic' | 'openai'
   model: text('model'),

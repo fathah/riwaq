@@ -18,6 +18,15 @@ export async function getAgentInOrg(agentId: string, orgId: string) {
   return agent ?? null
 }
 
+// Read at the point of use, including for jobs and tool calls prepared before
+// an operator changed permissions. A missing agent must never imply full access.
+export async function getDisabledCapabilities({ agentId, orgId }: { agentId: string; orgId: string }) {
+  const [row] = await db.select({ disabled: agents.disabledCapabilities }).from(agents)
+    .where(and(eq(agents.id, agentId), eq(agents.orgId, orgId))).limit(1)
+  if (!row) throw new Error('Agent unavailable')
+  return new Set(row.disabled)
+}
+
 export async function getKbInOrg(kbId: string, orgId: string) {
   if (!isUuid(kbId)) return null
   const [kb] = await db

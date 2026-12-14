@@ -242,3 +242,41 @@ it('exposes failed background jobs and lets only their operator retry them', asy
   expect((await api('POST', `/agents/${a.agent.id}/learning-jobs/${result.messageId}/retry`, other.key)).status).toBe(404)
   expect((await api('POST', `/agents/${a.agent.id}/learning-jobs/${result.messageId}/retry`, a.key)).status).toBe(202)
 })
+
+it('rejects every revoked built-in at execution, including previously prepared and scheduled calls', async () => {
+  const { agent, key } = await setup('capability-execution')
+  const path = `/agents/${agent.id}/capabilities`
+  const { toolsForContext, BASIC_TOOLS } = await import('../src/services/tools')
+  const turn = await prepareChatTurn({ agent, endUserId: 'alice', message: 'What time is it?' })
+  const context = turn.toolContext!
+  for (const { name } of BASIC_TOOLS) {
+    expect((await api('PATCH', path, key, { name, enabled: false })).status).toBe(200)
+    const result = await executeTool(context, { id: name, name, arguments: '{}' })
+    expect(result.action).toMatchObject({ name, status: 'error', summary: 'Unknown or disabled tool' })
+  }
+  expect(await toolsForContext(context)).toEqual([])
+  expect(await toolsForContext({ ...context, execution: 'scheduled' })).toEqual([])
+  expect(await toolsForContext({ ...context, visibility: 'group' })).toEqual([])
+  mock.complete.mockResolvedValueOnce({ ...answer(''), finishReason: 'tool_use',
+    toolCalls: [{ id: 'forged', name: 'remember_fact', arguments: '{"fact":"Private"}' }] })
+  await expect(runPrepared(turn)).rejects.toThrow('unavailable tool')
+  expect(mock.complete.mock.calls[0]![0].tools).toEqual([])
+  expect(await db.select().from(memories).where(eq(memories.orgId, agent.orgId))).toHaveLength(0)
+  await api('PATCH', path, key, { name: 'current_time', enabled: true })
+  expect((await executeTool(context, { id: 'time', name: 'current_time', arguments: '{}' })).action.status).toBe('ok')
+})
+
+it('does not replay a disabled learned step or reuse a revoked journal result', async () => {
+  const { agent, key } = await setup('capability-replay')
+  const input = { agent, endUserId: 'alice', message: 'List reminders and time', requestKey: 'retry' }
+  const step = { id: 'time', name: 'current_time', arguments: '{}' }
+  mock.complete.mockResolvedValueOnce({ ...answer(''), finishReason: 'tool_use', toolCalls: [step] })
+    .mockRejectedValueOnce(new Error('interrupted'))
+  await expect(runPrepared(await prepareChatTurn(input))).rejects.toThrow('interrupted')
+  await api('PATCH', `/agents/${agent.id}/capabilities`, key, { name: step.name, enabled: false })
+  await expect(runPrepared(await prepareChatTurn(input))).rejects.toMatchObject({ status: 403 })
+  const fresh = await prepareChatTurn({ ...input, requestKey: 'fresh' })
+  fresh.learnedCalls = [step, { ...step, id: 'reminders', name: 'list_reminders' }]
+  mock.complete.mockResolvedValueOnce(answer('Unavailable'))
+  expect((await runPrepared(fresh)).actions).toEqual([])
+})

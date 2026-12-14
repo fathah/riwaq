@@ -28,6 +28,7 @@ describe('OpenAPI contract', () => {
       })
     }
     for (const [path, verbs] of Object.entries({
+      '/agents/{id}/capabilities': ['get', 'patch'],
       '/users/{userId}/memories': ['get', 'post', 'delete'],
       '/users/{userId}/memories/{memoryId}': ['patch', 'delete'],
       '/users/{userId}/knowledge-bases': ['get', 'post'],
@@ -52,7 +53,6 @@ describe('OpenAPI contract', () => {
       '/agents/{id}/learned-answers/{laId}/retry',
       '/agents/{id}/learning-jobs',
       '/agents/{id}/learning-jobs/{messageId}/retry',
-      '/agents/{id}/capabilities',
       '/agents/{id}/reminders',
       '/agents/{id}/reminders/{rid}',
       '/agents/{id}/reminders/{rid}/retry',

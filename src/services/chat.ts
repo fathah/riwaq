@@ -1,6 +1,7 @@
 import { randomUUID, createHash } from 'node:crypto'
 import { and, desc, eq, sql } from 'drizzle-orm'
 import { db } from '../db/client'
+import { getDisabledCapabilities } from '../db/guards'
 import { agents, conversations, messages, endUsers } from '../db/schema'
 import { embedOne, EmbeddingProviderError, EmbeddingDimensionError } from '../lib/embeddings'
 import { logError } from '../lib/log-error'
@@ -10,7 +11,7 @@ import { recallMemories, getCustomerRevision } from './memory'
 import { resolveLlmConfig } from './llm-config'
 import { buildSystemPrompt } from '../prompts/system'
 import type { LearnPayload } from './learn'
-import { toolsForContext, type ToolContext, type Action } from './tools'
+import { toolsForContext, toolsForVisibility, type ToolContext, type Action } from './tools'
 import { validTimezone } from '../lib/reminder-time'
 import { claimToolRequest, loadToolJournal, saveToolRound, runJournaledTool } from './tool-journal'
 import { assertChatQuota, recordChatUsage, QuotaExceededError } from './usage'
@@ -193,18 +194,23 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
     conversationId = conv!.id
   }
 
-  const dbHistory = input.historyOverride ?? await loadHistory(conversationId, sourceId)
+  const [dbHistory, disabled] = await Promise.all([
+    input.historyOverride ?? loadHistory(conversationId, sourceId),
+    getDisabledCapabilities({ agentId: agent.id, orgId: agent.orgId }),
+  ])
+  const canSearch = !disabled.has('search_knowledge')
+  const canRecall = personal && !disabled.has('list_memories')
   const [routing, correction, routine] = await Promise.all([
     input.execution === 'scheduled'
       ? { route: 'action' as const, source: 'fast' as const, reason: 'scheduled workflow', query: message, usage: { inputTokens: 0, outputTokens: 0 } }
       : routeTurn({ message, history: dbHistory, llm, toolsEnabled: env.AGENT_TOOLS_ENABLED }),
-    queryKey ? getCorrection(agent.id, endUserId, queryKey) : null,
+    queryKey && (canSearch || canRecall) ? getCorrection(agent.id, endUserId, queryKey) : null,
     queryKey && env.AGENT_TOOLS_ENABLED && !sourceId ? learnedCalls({agentId: agent.id, endUserId}, queryKey) : [],
   ])
-  const needsKnowledge = routing.route === 'knowledge' || correction?.source === 'knowledge'
-    || ('needsKnowledge' in routing && routing.needsKnowledge === true)
+  const needsKnowledge = canSearch && (routing.route === 'knowledge' || correction?.source === 'knowledge'
+    || ('needsKnowledge' in routing && routing.needsKnowledge === true))
   const social = routing.route === 'conversation' && routing.source === 'fast'
-  const needsMemory = personal && (needsKnowledge || routing.route === 'memory')
+  const needsMemory = canRecall && (needsKnowledge || routing.route === 'memory')
   let queryEmbedding: number[] | undefined
   if (needsKnowledge || needsMemory) {
     try {
@@ -224,24 +230,30 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
   // 3 + 4. Retrieve knowledge + recall memory (+ history if not overridden).
   const [retrieved, memoryFacts] = await Promise.all([
     needsKnowledge ? searchChunks(agent.id, queryEmbedding!, TOP_K, { endUserId, visibility }) : Promise.resolve([]),
-    personal && !social ? recallMemories(agent.id, endUserId, queryEmbedding) : Promise.resolve([] as string[]),
+    canRecall && !social ? recallMemories(agent.id, endUserId, queryEmbedding) : Promise.resolve([] as string[]),
   ])
   // Bound history characters so neither long DB turns nor an arbitrarily large
   // client-supplied OpenAI history can blow the model's context window.
   const history = budgetHistory(input.historyOverride ?? dbHistory, env.HISTORY_CHAR_BUDGET)
 
   // 5. Compose the prompt.
+  const builtins = env.AGENT_TOOLS_ENABLED
+    ? toolsForVisibility(visibility, input.execution).map(tool => tool.name).filter(name => !disabled.has(name))
+    : []
+  const knowledgeHint = !canSearch ? 'Knowledge search is disabled.'
+    : needsKnowledge ? 'Use the retrieved knowledge.'
+    : builtins.includes('search_knowledge') ? 'Use search_knowledge when needed.' : ''
   const system = buildSystemPrompt({
     agentSystemPrompt: agent.systemPrompt,
-    memories: user?.displayName && !social ? [`Customer display name: ${user.displayName}`, ...memoryFacts] : memoryFacts,
-    correction: correction && (correction.source === 'customer' ||
+    memories: canRecall && user?.displayName && !social ? [`Customer display name: ${user.displayName}`, ...memoryFacts] : memoryFacts,
+    correction: correction && (correction.source === 'customer' ? canRecall :
       retrieved.some(r => r.id === correction.chunkId && r.content.includes(correction.text))) ? correction : null,
     context: retrieved.map((r) => ({ content: r.content, documentName: r.documentName, kbName: r.kbName })),
-    toolsEnabled: env.AGENT_TOOLS_ENABLED,
+    builtins,
     timezone,
     timezoneKnown,
     visibility,
-  }) + `\nTurn route: ${routing.route}. ${needsKnowledge ? 'Use the retrieved knowledge, and search again if necessary.' : 'Knowledge is available through search_knowledge when needed; no source has been retrieved yet.'} ${input.execution === 'scheduled' ? 'Execute the saved workflow. Do not create further schedules or mutate personal memory.' : ''}`
+  }) + `\nTurn route: ${routing.route}. ${knowledgeHint} ${input.execution === 'scheduled' ? 'Execute the saved workflow. Do not create further schedules or mutate personal memory.' : ''}`
   const llmMessages: ChatMessage[] = [...history, { role: 'user', content: message }]
 
   const citations: Citation[] = retrieved.map((r) => ({
@@ -282,9 +294,9 @@ async function prepareAcceptedTurn(input: ChatTurnInput, identity?: {
       questionEmbedding: queryEmbedding,
       topSimilarity: Math.max(0, ...citations.map(c => c.similarity)),
       provider: agent.provider, model: agent.model, timezone, memoryRevision,
-      skipReminderExtraction: !privateInteractive || !timezoneKnown || social || routing.route === 'clarify'
+      skipReminderExtraction: disabled.has('create_reminder') || !privateInteractive || !timezoneKnown || social || routing.route === 'clarify'
         || actions.some(a => a.name.includes('reminder') || a.name.includes('schedule')),
-      skipMemoryExtraction: !privateInteractive || social
+      skipMemoryExtraction: disabled.has('remember_fact') || !privateInteractive || social
         || (['action', 'clarify'].includes(routing.route) && !('customerFact' in routing && routing.customerFact))
         || actions.some(a => ['remember_fact', 'forget_memory'].includes(a.name)),
       skipTopicClassification: !needsKnowledge && !searchedKnowledge,
@@ -322,10 +334,14 @@ type RunOpts = { maxTokens?: number; temperature?: number; signal?: AbortSignal 
 
 // A read is not evidence that a requested edit happened. In particular, some
 // models stop immediately after list_memories and announce a successful write.
-function pendingMemoryEdit(request: RoutePlan['memoryRequest'], actions: Action[]) {
+function pendingMemoryEdit(request: RoutePlan['memoryRequest'], actions: Action[], allowed: Set<string>) {
   if (!request) return
   const tool = request === 'forget' ? 'forget_memory' : 'remember_fact'
   if (actions.some(a => a.name === tool && a.status === 'ok')) return
+  if (!allowed.has(tool) || (request !== 'remember' && !allowed.has('list_memories'))) {
+    const fallback = 'This agent cannot make that memory change.'
+    return { instruction: fallback, fallback }
+  }
   const listed = actions.some(a => a.name === 'list_memories' && a.status === 'ok')
   const instruction = request === 'remember'
     ? 'For an explicit new fact, call remember_fact before responding. For a correction, list memories and use the matching memoryId.'
@@ -391,10 +407,10 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
     yield { type: 'meta', conversationId, messageId, citations, model: llm.model }
     const socialOnly = prepared.routing?.route === 'conversation' && prepared.routing.source === 'fast'
     const availableTools = toolContext && !socialOnly ? await toolsForContext(toolContext) : []
+    const allowed = new Set(availableTools.map(tool => tool.name))
     if (toolContext) {
       lease ??= await claimToolRequest(toolContext)
       let saved = await loadToolJournal(toolContext)
-      const allowed = new Set(availableTools.map(tool => tool.name))
       if (!saved.length && prepared.learnedCalls?.length && prepared.learnedCalls.every(call => allowed.has(call.name))) {
         checkAbort()
         saved = await saveToolRound(toolContext, 0, 0, '', prepared.learnedCalls, lease.token)
@@ -421,7 +437,7 @@ async function* runAgent(prepared: PreparedTurn, opts: RunOpts, streaming: boole
       // Once the budget is used, request a final answer with no more tools.
       const tools = toolContext && round < env.AGENT_MAX_TOOL_ROUNDS && toolCount < 12 ? availableTools : undefined
       const pending = toolContext?.visibility === 'private'
-        ? pendingMemoryEdit(prepared.routing?.memoryRequest, actions) : undefined
+        ? pendingMemoryEdit(prepared.routing?.memoryRequest, actions, allowed) : undefined
       const roundSystem = pending && tools ? system + '\n' + pending.instruction : system
       const callOpts = { config: llm, system: roundSystem, messages: history, tools, maxTokens: opts.maxTokens, temperature: opts.temperature, signal: opts.signal }
       let response: StreamDone & { text?: string }

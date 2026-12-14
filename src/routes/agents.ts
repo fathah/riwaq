@@ -14,10 +14,40 @@ import { env } from '../env'
 export const agentsRoute = new Hono<AppEnv>()
 agentsRoute.use('*', orgAuth)
 
+function capabilities(disabled: string[], includeDisabled: boolean) {
+  const tools = BASIC_TOOLS.map(({ name, description }) => ({
+    name, description, enabled: env.AGENT_TOOLS_ENABLED && !disabled.includes(name),
+  }))
+  return { enabled: env.AGENT_TOOLS_ENABLED, tools: includeDisabled ? tools : tools.filter(tool => tool.enabled) }
+}
+
 agentsRoute.get('/agents/:id/capabilities', async c => {
   const agent = await getAgentInOrg(c.req.param('id'), c.get('orgId'))
   if (!agent) return c.json({ error: 'agent not found' }, 404)
-  return c.json({ enabled: env.AGENT_TOOLS_ENABLED, tools: env.AGENT_TOOLS_ENABLED ? BASIC_TOOLS.map(({ name, description }) => ({ name, description })) : [] })
+  return c.json(capabilities(agent.disabledCapabilities, c.req.query('includeDisabled') === 'true'))
+})
+
+const capabilityChange = z.object({
+  name: z.string().refine(name => BASIC_TOOLS.some(tool => tool.name === name)),
+  enabled: z.boolean(),
+}).strict()
+
+agentsRoute.patch('/agents/:id/capabilities', async c => {
+  const orgId = c.get('orgId')
+  const agent = await getAgentInOrg(c.req.param('id'), orgId)
+  if (!agent) return c.json({ error: 'agent not found' }, 404)
+  if (!env.AGENT_TOOLS_ENABLED) return c.json({ error: 'Agent tools are disabled on this server' }, 403)
+  const parsed = capabilityChange.safeParse(await c.req.json().catch(() => null))
+  if (!parsed.success) return c.json({ error: 'Provide a built-in capability name and a boolean enabled flag' }, 400)
+  const { name, enabled } = parsed.data
+  // Update one switch atomically. Concurrent edits to other switches survive.
+  const remaining = sql`array_remove(${agents.disabledCapabilities}, ${name}::text)`
+  const [updated] = await db.update(agents)
+    .set({ disabledCapabilities: enabled ? remaining : sql`array_append(${remaining}, ${name}::text)` })
+    .where(and(eq(agents.id, agent.id), eq(agents.orgId, orgId)))
+    .returning({ disabled: agents.disabledCapabilities })
+  if (!updated) return c.json({ error: 'agent not found' }, 404)
+  return c.json(capabilities(updated.disabled, true))
 })
 
 const createSchema = z.object({

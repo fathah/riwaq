@@ -50,6 +50,7 @@ export async function checkAnswer(input: {
 }): Promise<{ text: string; chunkId: string; documentId: string; documentName: string } | null> {
   const { agent, endUserId, question, answer } = input
   if (
+    agent.disabledCapabilities.includes('search_knowledge') ||
     !endUserId.trim() ||
     !question.trim() ||
     !answer.trim() ||
