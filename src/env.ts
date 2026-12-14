@@ -9,6 +9,7 @@ const schema = z.object({
   // LLM providers. An agent picks one via its `provider` field. Keys are optional
   // at boot so CRUD works without them; call sites throw a clear error if missing.
   ANTHROPIC_API_KEY: z.string().default(''),
+  ANTHROPIC_BASE_URL: z.string().url().default('https://api.anthropic.com'),
 
   // OpenAI-compatible endpoint — works for OpenAI, OpenRouter, Groq, Together,
   // local Ollama/vLLM/LM Studio, etc. Just point OPENAI_BASE_URL at the server.
@@ -223,6 +224,7 @@ const schema = z.object({
 })
 
 export const envSchema = schema
-export const env = envSchema.parse(process.env)
+// Track endpoints supplied through the dashboard separately from trusted deployment URLs.
+export const env = { ...envSchema.parse(process.env), guardEmbeddingUrl: false, guardOpenAIUrl: false, guardAnthropicUrl: false }
 
 export const isProd = env.NODE_ENV === 'production'

@@ -1,4 +1,5 @@
 import { env } from '../env'
+import { guardedFetch } from './guarded-fetch'
 
 // Embedding dimension — locked to the DB columns at migration time.
 export const EMBEDDING_DIM = env.EMBEDDING_DIM
@@ -8,27 +9,27 @@ type InputType = 'document' | 'query'
 
 // Auto-resolve: explicit provider wins; else use Voyage if a key is set; else the
 // offline in-process model (no key, no network, no extra service).
-function resolveProvider(): EmbeddingsProvider {
-  if (env.EMBEDDINGS_PROVIDER) return env.EMBEDDINGS_PROVIDER
-  return env.EMBEDDINGS_API_KEY ? 'voyage' : 'local'
+function resolveProvider(config = env): EmbeddingsProvider {
+  if (config.EMBEDDINGS_PROVIDER) return config.EMBEDDINGS_PROVIDER
+  return config.EMBEDDINGS_API_KEY ? 'voyage' : 'local'
 }
 
 export const CLOUDFLARE_MODEL = '@cf/qwen/qwen3-embedding-0.6b'
-const DEFAULT_MODEL: Record<EmbeddingsProvider, string> = {
+export const DEFAULT_MODEL: Record<EmbeddingsProvider, string> = {
   cloudflare: CLOUDFLARE_MODEL,
   voyage: 'voyage-3',
   openai: 'text-embedding-3-small',
   local: 'Xenova/all-MiniLM-L6-v2', // 384-dim, ~23MB; the canonical transformers.js embedder
 }
 
-function modelFor(provider: EmbeddingsProvider): string {
+function modelFor(provider: EmbeddingsProvider, config = env): string {
   if (provider === 'cloudflare') return DEFAULT_MODEL.cloudflare
-  return env.EMBEDDINGS_MODEL || DEFAULT_MODEL[provider]
+  return config.EMBEDDINGS_MODEL || DEFAULT_MODEL[provider]
 }
 
-export function systemEmbeddingConfig() {
-  const provider = resolveProvider()
-  return { provider, model: modelFor(provider), dimensions: EMBEDDING_DIM }
+export function systemEmbeddingConfig(config = env) {
+  const provider = resolveProvider(config)
+  return { provider, model: modelFor(provider, config), dimensions: EMBEDDING_DIM }
 }
 
 export class EmbeddingDimensionError extends Error {}
@@ -127,14 +128,16 @@ const VOYAGE_BATCH = 128
 
 async function voyageEmbed(texts: string[], inputType: InputType): Promise<number[][]> {
   if (!env.EMBEDDINGS_API_KEY) throw new Error('EMBEDDINGS_API_KEY is not set — cannot use the voyage provider.')
+  const key = env.EMBEDDINGS_API_KEY
+  const model = modelFor('voyage')
   const out: number[][] = []
   for (let i = 0; i < texts.length; i += VOYAGE_BATCH) {
     const slice = texts.slice(i, i + VOYAGE_BATCH)
     const res = await fetch(VOYAGE_URL, {
       method: 'POST',
-      headers: { Authorization: `Bearer ${env.EMBEDDINGS_API_KEY}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ model: modelFor('voyage'), input: slice, input_type: inputType }),
-      signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+      headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model, input: slice, input_type: inputType }),
+      redirect: 'error', signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
     })
     await checkEmbeddingResponse('Voyage', res)
     const json = (await res.json()) as { data: { embedding: number[] }[] }
@@ -151,7 +154,8 @@ async function openaiEmbed(texts: string[], provider: 'openai' | 'cloudflare' = 
   const base = cloudflare
     ? `https://api.cloudflare.com/client/v4/accounts/${env.CLOUDFLARE_ACCOUNT_ID}/ai/v1`
     : env.EMBEDDINGS_BASE_URL.replace(/\/$/, '')
-  const res = await fetch(`${base}/embeddings`, {
+  const request = !cloudflare && env.guardEmbeddingUrl ? guardedFetch : fetch
+  const res = await request(`${base}/embeddings`, {
     method: 'POST',
     headers: { Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ model: modelFor(provider), input: texts, dimensions: EMBEDDING_DIM }),

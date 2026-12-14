@@ -1,4 +1,5 @@
 import { readSystemSettings, updateSystemSettings, SettingsError } from '../services/system-settings'
+import { CatalogError, listProviderModels } from '../services/provider-models'
 import { Hono } from 'hono'
 import { env } from '../env'
 import { adminAuth } from '../lib/admin-auth'
@@ -60,6 +61,16 @@ function systemModels() {
   return { llm: { provider, model }, embeddings: systemEmbeddingConfig() }
 }
 
+systemRoute.post('/admin/system/models', adminAuth, async c => {
+  c.header('Cache-Control', 'no-store')
+  try {
+    return c.json({ models: await listProviderModels(await c.req.json().catch(() => null)) })
+  } catch (error) {
+    if (error instanceof CatalogError) return c.json({ error: error.message }, 400)
+    throw error
+  }
+})
+
 systemRoute.get('/admin/system/ai', adminAuth, c => {
   c.header('Cache-Control', 'no-store')
   return c.json(systemModels())
@@ -88,7 +99,7 @@ systemRoute.post('/admin/system/test-ai', adminAuth, async c => {
   const [llm, embeddings] = await Promise.all([
     check({ provider, model }, async signal => {
       const config = await resolveSystemLlmConfig()
-      if (!config.apiKey) return `Set ${provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY'} on the API server.`
+      if (!config.apiKey) return `Add a key in AI connections or set ${provider === 'openai' ? 'OPENAI_API_KEY' : 'ANTHROPIC_API_KEY'} on the server.`
       const result = await complete({
         config, signal, maxTokens: 64,
         system: 'This is a connection test.',

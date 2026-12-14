@@ -1,6 +1,6 @@
 import { Hono } from 'hono'
 import { z } from 'zod'
-import { and, asc, desc, eq, isNull, or, sql } from 'drizzle-orm'
+import { and, asc, desc, eq, isNull, or, sql, type SQL } from 'drizzle-orm'
 import { db } from '../db/client'
 import { organizations } from '../db/schema'
 import { orgAuth } from '../middleware/auth'
@@ -258,7 +258,7 @@ organizationsRoute.put('/organizations/llm', orgAuth, async (c) => {
     }
   }
 
-  const patch: Record<string, string | boolean | null> = {}
+  const patch: Record<string, string | boolean | null | SQL> = {}
   if ('provider' in parsed.data) patch.llmProvider = parsed.data.provider ?? null
   if ('baseUrl' in parsed.data) patch.llmBaseUrl = parsed.data.baseUrl ?? null
   // Encrypt the tenant LLM key at rest (no-op passthrough when no master key is set).
@@ -276,6 +276,15 @@ organizationsRoute.put('/organizations/llm', orgAuth, async (c) => {
   if ('model' in parsed.data) patch.llmModel = parsed.data.model ?? null
 
   if (Object.keys(patch).length === 0) return c.json({ error: 'no fields to update' }, 400)
+
+  // Bind new credentials to the selected provider, including when inherited.
+  if (patch.llmApiKey && !patch.llmProvider) {
+    patch.llmProvider = parsed.data.provider === null ? env.LLM_DEFAULT_PROVIDER
+      : sql`coalesce(${organizations.llmProvider}, ${env.LLM_DEFAULT_PROVIDER})`
+  } else if (parsed.data.provider === null && parsed.data.apiKey === undefined) {
+    // Keep the binding until the organization removes or replaces its key.
+    patch.llmProvider = sql`case when ${organizations.llmApiKey} is null then null else ${organizations.llmProvider} end`
+  }
 
   const [org] = await db
     .update(organizations)

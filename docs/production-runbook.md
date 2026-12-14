@@ -44,8 +44,8 @@ tenant usage above 80% of any configured ceiling.
    `npm run secrets:rotate -- --dry-run`. This validates every encrypted envelope
    and reports counts only. If it succeeds, run the same command with `--apply`.
    All encrypted columns are rewrapped in one locked transaction, including
-   integration secrets and pending ingestion source. One failure rolls back every
-   change. Set the new `SECRET_ENCRYPTION_KEY` before restarting writers; never
+   system provider keys, integration secrets and pending ingestion source.
+   One failure rolls back every change. Set the new `SECRET_ENCRYPTION_KEY` before restarting writers; never
    replace the running key before re-encryption. Explicitly plaintext legacy values
    are counted separately and sealed on startup under the new key. Verify the
    legacy plaintext count is cleared before accepting traffic. Never pass keys in

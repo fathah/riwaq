@@ -335,6 +335,31 @@ async function adminRequest<T>(path: string, init: RequestInit = {}): Promise<T>
   return payload as T
 }
 
+export type SettingValue = string | number | boolean | null
+export type SystemField = {
+  key: string
+  group: string
+  label: string
+  value: SettingValue
+  overridden: boolean
+  locked: boolean
+  secret?: boolean
+  configured?: boolean
+  endpoint?: string
+  mismatch?: boolean
+}
+export type SystemSettings = { revision: number; fields: SystemField[]; embeddingModels: Record<string, string> }
+
+export function getSystemSettings() {
+  return adminRequest<SystemSettings>('/admin/system/settings')
+}
+
+export function updateSystemSettings(revision: number, changes: Record<string, SettingValue>) {
+  return adminRequest<SystemSettings>('/admin/system/settings', {
+    method: 'PATCH', body: JSON.stringify({ revision, changes }),
+  })
+}
+
 export type SystemModel = {
   provider: string
   model: string
@@ -347,6 +372,14 @@ export type ConnectionResult = SystemModel & {
   durationMs: number
   ok: boolean
   error: string | null
+}
+
+export type ModelQuery = { provider: 'openai' | 'anthropic'; baseUrl: string; apiKey?: string }
+
+export function listProviderModels(query: ModelQuery) {
+  return adminRequest<{ models: string[] }>('/admin/system/models', {
+    method: 'POST', body: JSON.stringify(query), signal: AbortSignal.timeout(12_000),
+  })
 }
 
 export function getSystemModels() {

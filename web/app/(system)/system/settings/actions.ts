@@ -1,5 +1,7 @@
 'use server'
 
+import { revalidatePath } from 'next/cache'
+import { listProviderModels, updateSystemSettings, type ModelQuery, type SettingValue } from '../../../../lib/riwaq'
 import { requireSystemConsole } from '../../../../lib/auth'
 import { RiwaqApiError, testSystemConnections, testSystemEmbeddings, type ConnectionResult } from '../../../../lib/riwaq'
 
@@ -25,4 +27,26 @@ export async function testConnectionsAction(target: 'both' | 'embeddings'): Prom
     }
   }
   return { error: 'Could not complete the tests. Check the Riwaq API connection and try again.' }
+}
+
+export async function saveSettingsAction(revision: number, changes: Record<string, SettingValue>) {
+  await requireSystemConsole()
+  try {
+    await updateSystemSettings(revision, changes)
+  } catch (error) {
+    if (error instanceof RiwaqApiError && [400, 409].includes(error.status)) return { error: error.message }
+    return { error: 'Could not save settings. Check the API connection.' }
+  }
+  revalidatePath('/system/settings')
+  return {}
+}
+
+export async function loadModelsAction(query: ModelQuery): Promise<{ models: string[]; error?: string }> {
+  await requireSystemConsole()
+  try {
+    return await listProviderModels(query)
+  } catch (error) {
+    return { models: [], error: error instanceof RiwaqApiError && error.status === 400
+      ? error.message : 'Model list unavailable. Enter a model ID manually.' }
+  }
 }

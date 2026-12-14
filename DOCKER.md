@@ -77,6 +77,7 @@ In the deployment directory, create `.env` beside `docker-compose.prod.yml`. If 
 cp -n .env.production.example .env
 openssl rand -base64 32  # use for SECRET_ENCRYPTION_KEY
 openssl rand -base64 32  # use a different value for END_USER_SIGNING_SECRET
+openssl rand -hex 32     # use for POSTGRES_PASSWORD
 openssl rand -hex 32     # use for ADMIN_TOKEN
 openssl rand -hex 32     # use a different value for RIWAQ_DASHBOARD_TOKEN
 ```
@@ -84,8 +85,21 @@ openssl rand -hex 32     # use a different value for RIWAQ_DASHBOARD_TOKEN
 Replace every `change-me` value in `.env`. Keep this Git-ignored file private.
 Compose loads it directly into the API. The database and dashboard receive only their own settings.
 Compose sets the internal database and cache URLs and keeps the API on container port 3000.
-Use `API_PORT` and `WEB_PORT` for host ports. `LLM_ALLOWED_HOSTS` must include every LLM hostname that organizations
-are allowed to use.
+The five required secrets are enough to start a fresh Compose deployment. After signing in,
+open **System settings → Chat models** to select a provider and enter its key.
+Compose permits `api.openai.com,api.anthropic.com` for organization endpoints by default.
+For other providers, set `LLM_ALLOWED_HOSTS` to the full list of approved hostnames.
+Set `OPENAI_BASE_URL` before saving a system key for an OpenAI-compatible service.
+
+### Domains and ports
+
+Route the dashboard domain to `web` on container port `3001`. No dashboard URL variable
+is needed. Use HTTPS for the production session cookie and preserve the original host
+through your proxy. The dashboard reaches the API internally at `http://api:3000`.
+If you publish the API, route its domain to `api` on container port `3000` and set
+`RIWAQ_PUBLIC_API_URL` to that external API origin for display in the dashboard.
+The display defaults to `http://localhost:3000`. Set `API_PORT` and `WEB_PORT` only
+to override Compose's published host ports.
 
 Pull and start the stack:
 

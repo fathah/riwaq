@@ -218,7 +218,24 @@ Search by name or ID, filter by model provider, or sort by name or creation date
 The dashboard uses `GET /admin/organization-directory` for server-side pagination.
 The original `GET /admin/organizations` still returns the full array.
 
-**System settings** shows active models without contacting providers. Select
+**System settings** lets host administrators manage chat providers and keys, organization
+quotas, retrieval, memory, agent tools, messaging, reminders, workflows and request limits.
+Save each section separately. **Reset** followed by **Save changes** removes an override
+and restores its environment value or built-in default. Other API replicas and pollers
+check for changes every five seconds. A tool or worker disabled at startup stays disabled
+on that server.
+
+Chat keys require `SECRET_ENCRYPTION_KEY`. Riwaq encrypts saved keys and never sends them
+back to the browser. Configure the host endpoint, provider allowlist, embedding index,
+database connections and deployment credentials in the server environment. On upgrades,
+keep your existing secrets and embedding configuration.
+
+With `X-Admin-Token`, read `GET /admin/system/settings` and send the current revision with
+only changed fields to `PATCH /admin/system/settings`, for example
+`{"revision":0,"changes":{"AGENT_MAX_TOOL_ROUNDS":3}}`. A null value restores the default.
+A stale revision returns HTTP 409.
+
+**AI connections** shows active models without contacting providers. Select
 **Test embeddings** to check only the embedding service or **Test connections**
 to check both services. The combined check requests a short chat reply and embeds sample text, verifying
 that the vector is usable and matches `EMBEDDING_DIM`. Each result shows the
@@ -315,15 +332,13 @@ curl -s $B/agents/$AGENT/analytics/top-questions -H "authorization: Bearer $KEY"
 
 ### Choosing the LLM
 
-The LLM config (`provider`, `model`, `baseURL`, `apiKey`) resolves through three layers —
-each fills in what the one below leaves unset:
+The most specific configured chat setting wins.
 
 ```
-agent override  →  organization config  →  .env default
+agent override  →  organization config  →  system settings  →  deployment default
 ```
 
-So an organization can **bring its own endpoint/key/model**, while the deployment-wide
-`.env` provides the fallback. `provider` is `anthropic` (Claude) or `openai` (**any**
+An organization can **bring its own endpoint/key/model**. `provider` is `anthropic` (Claude) or `openai` (**any**
 OpenAI-compatible endpoint: OpenAI, OpenRouter, Groq, Together, Ollama, vLLM, LM Studio…).
 When a business selects a different endpoint, configure its own provider key.
 Deployment credentials stay on the deployment's configured endpoint.

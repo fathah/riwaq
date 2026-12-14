@@ -1,7 +1,7 @@
 import { isUuid } from './uuid'
 
 const events = [
-  'chat.embedding_failed',
+  'system.settings_refresh_failed', 'chat.embedding_failed',
   'http.request_failed', 'chat.model_failed', 'learn.topic_failed', 'learn.memory_failed',
   'learn.reminder_failed', 'learn.metering_failed', 'reminder.claim_failed', 'reminder.fire_failed',
   'reminder.compose_failed', 'reminder.poll_failed', 'telegram.auth_failed', 'telegram.poll_retry',

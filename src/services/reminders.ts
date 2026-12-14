@@ -146,7 +146,7 @@ function ownedClaim(r: ReminderRow) {
 }
 
 /** Claim one at a time so a large batch never lets waiting claims expire. */
-async function claimDue(): Promise<ReminderRow | null> {
+async function claimDue(leaseMs: number): Promise<ReminderRow | null> {
   const now = new Date()
   return db.transaction(async (tx) => {
     const expired = and(eq(reminders.status, 'firing'), or(isNull(reminders.claimUntil), lte(reminders.claimUntil, now)))
@@ -158,7 +158,7 @@ async function claimDue(): Promise<ReminderRow | null> {
     )).orderBy(reminders.nextFireAt).limit(1).for('update', { skipLocked: true })
     if (!due) return null
     const [row] = await tx.update(reminders).set({
-      status: 'firing', claimToken: randomUUID(), claimUntil: new Date(now.getTime() + env.REMINDER_CLAIM_LEASE_MS),
+      status: 'firing', claimToken: randomUUID(), claimUntil: new Date(now.getTime() + leaseMs),
       attemptCount: sql`${reminders.attemptCount} + 1`, updatedAt: now,
     }).where(eq(reminders.id, due.id)).returning()
     return row!
@@ -167,14 +167,15 @@ async function claimDue(): Promise<ReminderRow | null> {
 
 export async function runReminderTick(options: { signal?: AbortSignal } = {}): Promise<number> {
   let count = 0
+  const leaseMs = env.REMINDER_CLAIM_LEASE_MS
   for (; count < env.REMINDER_BATCH; count++) {
-    if (options.signal?.aborted) break
-    const r = await claimDue()
+    if (options.signal?.aborted || (options.signal && !env.REMINDER_SCHEDULER_ENABLED)) break
+    const r = await claimDue(leaseMs)
     if (!r) break
     const renewal = setInterval(() => {
-      db.update(reminders).set({ claimUntil: new Date(Date.now() + env.REMINDER_CLAIM_LEASE_MS), updatedAt: new Date() })
+      db.update(reminders).set({ claimUntil: new Date(Date.now() + leaseMs), updatedAt: new Date() })
         .where(ownedClaim(r)).catch((error) => logError('reminder.claim_failed', error, { resourceId: r.id }))
-    }, Math.max(250, Math.floor(env.REMINDER_CLAIM_LEASE_MS / 3)))
+    }, Math.max(250, Math.floor(leaseMs / 3)))
     renewal.unref()
     try { await fireReminder(r) }
     catch (error) {
@@ -283,19 +284,25 @@ async function composeMessage(r: ReminderRow): Promise<string> {
   }
 }
 
+let intervalMs: number | undefined
 let timer: NodeJS.Timeout | undefined
 let currentTick: Promise<number> | undefined
 let schedulerAbort: AbortController | undefined
 export function startReminderScheduler(): void {
-  if (!env.REMINDER_SCHEDULER_ENABLED || timer) return
-  schedulerAbort = new AbortController()
+  // Refresh polling without aborting a delivery already in progress.
+  const interval = env.REMINDER_SCHEDULER_ENABLED ? env.REMINDER_POLL_INTERVAL_MS : undefined
+  if (interval === intervalMs) return
+  if (timer) clearInterval(timer)
+  intervalMs = interval
+  if (!interval) return
+  schedulerAbort ??= new AbortController()
   const signal = schedulerAbort.signal
   const tick = () => {
     if (currentTick || signal.aborted) return
     currentTick = runReminderTick({ signal })
     currentTick.catch((error) => logError('reminder.poll_failed', error)).finally(() => { currentTick = undefined })
   }
-  timer = setInterval(tick, env.REMINDER_POLL_INTERVAL_MS)
+  timer = setInterval(tick, interval)
   timer.unref()
   tick()
   console.log(`[reminders] scheduler running (every ${env.REMINDER_POLL_INTERVAL_MS}ms)`)
@@ -303,7 +310,9 @@ export function startReminderScheduler(): void {
 export async function stopReminderScheduler(): Promise<void> {
   if (timer) clearInterval(timer)
   timer = undefined
+  intervalMs = undefined
   schedulerAbort?.abort()
+  schedulerAbort = undefined
   // Finish the current delivery before closing the database; don't claim more.
   await currentTick?.catch(() => {})
 }

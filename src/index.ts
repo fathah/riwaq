@@ -171,24 +171,12 @@ async function main() {
   startReminderScheduler()
 
   // Other replicas and background workers pick up changes without an API restart.
-  let reminders = [env.REMINDER_SCHEDULER_ENABLED, env.REMINDER_POLL_INTERVAL_MS].join()
-  let schedules = [env.SCHEDULE_SCHEDULER_ENABLED, env.SCHEDULE_POLL_INTERVAL_MS].join()
   let telegram = env.TELEGRAM_POLLING_ENABLED
   let refreshing: Promise<void> | undefined
   async function reconcile() {
     await refreshSystemSettings()
-    const reminderConfig = [env.REMINDER_SCHEDULER_ENABLED, env.REMINDER_POLL_INTERVAL_MS].join()
-    if (reminders !== reminderConfig) {
-      await stopReminderScheduler()
-      startReminderScheduler()
-      reminders = reminderConfig
-    }
-    const scheduleConfig = [env.SCHEDULE_SCHEDULER_ENABLED, env.SCHEDULE_POLL_INTERVAL_MS].join()
-    if (schedules !== scheduleConfig) {
-      await stopScheduleScheduler()
-      startScheduleScheduler()
-      schedules = scheduleConfig
-    }
+    startReminderScheduler()
+    startScheduleScheduler()
     if (telegram !== env.TELEGRAM_POLLING_ENABLED) {
       const enable = env.TELEGRAM_POLLING_ENABLED
       if (enable) await startTelegramPolling()

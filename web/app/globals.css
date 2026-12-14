@@ -1027,3 +1027,52 @@ body:has(.playground-panel.is-focused) { overflow: hidden; }
   .chat-composer > div { padding: 7px 8px 7px 13px; }
   .chat-composer small { display: none; }
 }
+
+/* Host settings */
+.system-editor { display: grid; grid-template-columns: 234px minmax(0, 1fr); border: 1px solid var(--line); border-radius: 8px; background: white; }
+.system-editor nav { display: flex; flex-direction: column; gap: 4px; padding: 14px; border-right: 1px solid var(--line); }
+.system-editor nav button { display: flex; align-items: center; gap: 10px; padding: 11px 12px; border: 0; border-radius: 5px; background: transparent; color: var(--muted); font-size: var(--text-small); font-weight: 650; text-align: left; cursor: pointer; }
+.system-editor nav svg { width: 17px; height: 17px; flex-shrink: 0; }
+.system-editor nav button:hover { background: var(--soft); }
+.system-editor nav button[aria-pressed=true] { background: var(--ink); color: white; }
+.system-editor nav i { width: 6px; height: 6px; border-radius: 50%; background: currentColor; margin-left: auto; }
+.system-editor form { display: flex; flex-direction: column; gap: 20px; min-width: 0; padding: 24px; }
+.system-editor h3 { font-size: 1.25rem; margin: 0; letter-spacing: -.4px; font-weight: 650; }
+.system-editor fieldset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; padding: 0; margin: 0; min-width: 0; border: 0; }
+.system-field { display: flex; flex-direction: column; align-items: stretch; gap: 6px; min-width: 0; }
+.system-field > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.system-field label { font-size: var(--text-small); font-weight: 650; }
+.system-field > div button { font-size: var(--text-caption); cursor: pointer; color: var(--muted); background: transparent; border: none; padding: 0; text-decoration: underline; text-underline-offset: 3px; }
+.system-field input, .system-field select, .system-reset { font-size: var(--text-control); height: 42px; padding-block: 8px; }
+.system-field select { padding-right: 32px; }
+.embedding-note { margin: 0; color: var(--muted); font-size: var(--text-small); }
+.system-field :is(input, select):disabled { opacity: 1; color: var(--muted); background-color: var(--soft); }
+.system-field:has(#EMBEDDINGS_MODEL:disabled) { grid-column: 1 / -1; }
+.system-field .capability-switch { margin: -1px 0 -1px -4px; }
+.system-field small, .system-reset { color: var(--muted); overflow-wrap: anywhere; font-size: var(--text-caption); }
+.system-editor footer { display: flex; margin-top: auto; justify-content: flex-end; gap: 10px; border-top: 1px solid var(--line); padding-top: 16px; }
+.system-editor footer .button { min-height: 38px; font-size: var(--text-small); padding: 9px 14px; }
+.system-info { margin-top: 20px; }
+.system-info summary { color: var(--muted); font-size: var(--text-small); font-weight: 650; cursor: pointer; margin-bottom: 12px; }
+@media (max-width: 850px) {
+  .system-editor { grid-template-columns: minmax(0, 1fr); }
+  .system-editor nav { flex-direction: row; overflow-x: auto; border: 0; border-bottom: 1px solid var(--line); padding: 10px; }
+  .system-editor nav button { flex-shrink: 0; }
+  .system-editor form { padding: 16px; }
+}
+@media (max-width: 580px) {
+  .system-editor fieldset { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+}
+
+.ai-checks { margin: 0 0 22px; }
+.check-results > div { display: flex; flex-direction: column; align-items: stretch; }
+.check-results .button { min-height: 34px; padding: 7px 12px; align-self: flex-start; font-size: var(--text-small); margin-top: auto; }
+.check-results .check-model:last-of-type, .check-results .check-detail { margin-bottom: 16px; }
+.system-editor.embedding-editor { display: block; border: 0; }
+.chat-setup .modal-actions .button-primary { margin-left: auto; }
+.chat-setup small { overflow-wrap: anywhere; font-weight: 400; }
+.model-choices { display: grid; max-height: min(34dvh, 280px); overflow: auto; border: 1px solid var(--line); border-radius: 6px; }
+.model-choices button { display: flex; justify-content: space-between; align-items: center; gap: 8px; background: white; color: var(--ink); text-align: left; cursor: pointer; border: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; overflow-wrap: anywhere; font-size: var(--text-small); }
+.model-choices button:last-child { border: 0; }
+.model-choices button:is(:hover, [aria-pressed=true]) { background: var(--soft); }
+.model-choices button:focus-visible { outline-offset: -3px; }

@@ -477,6 +477,48 @@ export const openApiDocument = {
     '/organizations/usage': {
       get: { tags: ['Organizations'], summary: 'Persistent usage + live storage counts and ceilings', security: [{ orgApiKey: [] }], responses: { '200': { description: 'Usage includes live counts of agents, knowledgeBases and sharedKnowledgeBases for this organization' } } },
     },
+    '/admin/system/settings': {
+      get: {
+        tags: ['Admin'], summary: 'Read system defaults and revision. Secret fields only report configuration status.',
+        security: [{ adminToken: [] }],
+        responses: { '200': { description: 'Revision and editable fields grouped by category' }, '401': { description: 'Admin token required' } },
+      },
+      patch: {
+        tags: ['Admin'], summary: 'Update system defaults. Send null for a field to restore its deployment default.',
+        security: [{ adminToken: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: {
+          type: 'object', additionalProperties: false, required: ['revision', 'changes'],
+          properties: {
+            revision: { type: 'integer', minimum: 0 },
+            changes: { type: 'object', minProperties: 1, additionalProperties: { type: ['string', 'boolean', 'number', 'null'] } },
+          },
+        }, example: { revision: 0, changes: { AGENT_MAX_TOOL_ROUNDS: 3 } } } } },
+        responses: {
+          '200': { description: 'Updated revision and fields without secrets' }, '400': { description: 'Invalid or locked setting' },
+          '401': { description: 'Admin token required' }, '409': { description: 'Stale revision or embedding index in use.' },
+        },
+      },
+    },
+    '/admin/system/models': {
+      post: {
+        tags: ['Admin'], summary: 'List chat model IDs for a proposed connection without saving it',
+        security: [{ adminToken: [] }],
+        requestBody: { required: true, content: { 'application/json': { schema: {
+          type: 'object', additionalProperties: false, required: ['provider', 'baseUrl'],
+          properties: {
+            provider: { type: 'string', enum: ['openai', 'anthropic'] },
+            baseUrl: { type: 'string', format: 'uri' },
+            apiKey: { type: 'string', writeOnly: true, description: 'Omit to use a configured key for the same provider and URL.' },
+          },
+        } } } },
+        responses: {
+          '200': { description: 'Available models', content: { 'application/json': { schema: {
+            type: 'object', properties: { models: { type: 'array', items: { type: 'string' } } },
+          } } } },
+          '400': { description: 'Invalid connection or model list unavailable' }, '401': { description: 'Admin token required' },
+        },
+      },
+    },
     '/admin/system/ai': {
       get: {
         tags: ['Admin'], summary: 'Read active system model names without contacting providers',

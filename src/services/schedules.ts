@@ -138,7 +138,7 @@ function claimOwned(row: ScheduleRow) {
     eq(scheduledWorkflows.leaseToken, row.leaseToken!), gte(scheduledWorkflows.leasedUntil, new Date()))
 }
 
-async function claimDue(): Promise<{ schedule: ScheduleRow; run: RunRow } | null> {
+async function claimDue(leaseMs: number): Promise<{ schedule: ScheduleRow; run: RunRow } | null> {
   const now = new Date()
   return db.transaction(async tx => {
     const exhausted = await tx.update(scheduledWorkflows).set({ status: 'error', leaseToken: null, leasedUntil: null, lastError: 'Scheduled workflow exhausted its attempt budget', updatedAt: now })
@@ -151,7 +151,7 @@ async function claimDue(): Promise<{ schedule: ScheduleRow; run: RunRow } | null
       or(isNull(scheduledWorkflows.leasedUntil), lte(scheduledWorkflows.leasedUntil, now))))
       .orderBy(scheduledWorkflows.nextAttemptAt, scheduledWorkflows.id).limit(1).for('update', { skipLocked: true })
     if (!due) return null
-    const [schedule] = await tx.update(scheduledWorkflows).set({ leaseToken: randomUUID(), leasedUntil: new Date(now.getTime() + env.SCHEDULE_CLAIM_LEASE_MS),
+    const [schedule] = await tx.update(scheduledWorkflows).set({ leaseToken: randomUUID(), leasedUntil: new Date(now.getTime() + leaseMs),
       attemptCount: due.attemptCount + 1, updatedAt: now }).where(eq(scheduledWorkflows.id, due.id)).returning()
     const [run] = await tx.insert(scheduledRuns).values({ scheduleId: due.id, scheduledFor: due.nextRunAt, attempts: 1 })
       .onConflictDoUpdate({ target: [scheduledRuns.scheduleId, scheduledRuns.scheduledFor], set: {
@@ -206,20 +206,21 @@ async function failRun(schedule: ScheduleRow, run: RunRow): Promise<void> {
 
 export async function runScheduleTick(options: { signal?: AbortSignal } = {}): Promise<number> {
   let count = 0
+  const leaseMs = env.SCHEDULE_CLAIM_LEASE_MS
   for (; count < env.SCHEDULE_BATCH; count++) {
-    if (options.signal?.aborted) break
-    const claimed = await claimDue()
+    if (options.signal?.aborted || (options.signal && !env.SCHEDULE_SCHEDULER_ENABLED)) break
+    const claimed = await claimDue(leaseMs)
     if (!claimed) break
     const { schedule, run } = claimed
     const controller = new AbortController()
     const abort = () => controller.abort()
     options.signal?.addEventListener('abort', abort, { once: true })
     const renew = async () => {
-      const rows = await db.update(scheduledWorkflows).set({ leasedUntil: new Date(Date.now() + env.SCHEDULE_CLAIM_LEASE_MS), updatedAt: new Date() })
+      const rows = await db.update(scheduledWorkflows).set({ leasedUntil: new Date(Date.now() + leaseMs), updatedAt: new Date() })
         .where(claimOwned(schedule)).returning({ id: scheduledWorkflows.id })
       if (!rows.length) controller.abort()
     }
-    const timer = setInterval(() => { void renew().catch(() => controller.abort()) }, Math.max(250, Math.floor(env.SCHEDULE_CLAIM_LEASE_MS / 3)))
+    const timer = setInterval(() => { void renew().catch(() => controller.abort()) }, Math.max(250, Math.floor(leaseMs / 3)))
     timer.unref()
     try {
       let responseText = run.responseText
@@ -257,17 +258,24 @@ export async function runScheduleTick(options: { signal?: AbortSignal } = {}): P
   return count
 }
 
+let intervalMs: number | undefined
 let timer: NodeJS.Timeout | undefined
 let active: Promise<number> | undefined
 let shutdown: AbortController | undefined
 export function startScheduleScheduler(): void {
-  if (!env.SCHEDULE_SCHEDULER_ENABLED || timer) return
-  shutdown = new AbortController()
+  // Refresh polling without aborting a delivery already in progress.
+  const interval = env.SCHEDULE_SCHEDULER_ENABLED ? env.SCHEDULE_POLL_INTERVAL_MS : undefined
+  if (interval === intervalMs) return
+  if (timer) clearInterval(timer)
+  intervalMs = interval
+  if (!interval) return
+  shutdown ??= new AbortController()
+  const signal = shutdown.signal
   const tick = () => {
-    if (active || shutdown!.signal.aborted) return
-    active = runScheduleTick({ signal: shutdown!.signal }).catch(error => { logError('schedule.poll_failed', error); return 0 }).finally(() => { active = undefined })
+    if (active || signal.aborted) return
+    active = runScheduleTick({ signal }).catch(error => { logError('schedule.poll_failed', error); return 0 }).finally(() => { active = undefined })
   }
-  timer = setInterval(tick, env.SCHEDULE_POLL_INTERVAL_MS)
+  timer = setInterval(tick, interval)
   timer.unref()
   tick()
 }
@@ -275,6 +283,8 @@ export function startScheduleScheduler(): void {
 export async function stopScheduleScheduler(): Promise<void> {
   if (timer) clearInterval(timer)
   timer = undefined
+  intervalMs = undefined
   shutdown?.abort()
+  shutdown = undefined
   await active
 }

@@ -8,6 +8,11 @@ import { DEFAULT_MODEL, type LlmConfig, type Provider } from '../lib/llm'
 import { assertPublicUrl } from '../lib/url-guard'
 import { normalizeStoredProviderApiKey } from '../lib/provider-api-key'
 
+// Legacy organization keys without an explicit provider belong to the deployment
+// provider at startup. A dashboard edit must never redirect those keys.
+const startupProvider = env.LLM_DEFAULT_PROVIDER
+const startupUrls = { openai: env.OPENAI_BASE_URL, anthropic: env.ANTHROPIC_BASE_URL }
+
 type AgentOverride = { provider: string | null; model: string | null }
 type OrgLlmRow = {
   provider: string | null
@@ -46,12 +51,9 @@ async function loadOrgLlm(orgId: string): Promise<OrgLlmRow | undefined> {
 }
 
 /**
- * Resolve the effective LLM config for a call by merging three layers:
+ * Resolve the effective LLM config in this order.
  *
- *   agent override  →  org config  →  .env default
- *
- * Anything an org leaves unset falls back to the deployment's env defaults, so
- * `baseURL` and `model` "default from .env" exactly as configured.
+ *   agent override  →  org config  →  system settings  →  deployment defaults
  */
 export async function resolveLlmConfig(orgId: string, agent?: AgentOverride): Promise<LlmConfig> {
   return resolveConfig(await loadOrgLlm(orgId), agent)
@@ -63,13 +65,13 @@ export function resolveSystemLlmConfig(): Promise<LlmConfig> {
 
 async function resolveConfig(org?: OrgLlmRow, agent?: AgentOverride): Promise<LlmConfig> {
   const envProvider = env.LLM_DEFAULT_PROVIDER as Provider
-  const provider = (agent?.provider || org?.provider || envProvider) as Provider
+  const orgIntendedProvider = (org?.provider as Provider) || (org?.apiKey ? startupProvider : envProvider)
+  const provider = (agent?.provider || orgIntendedProvider) as Provider
 
   // The org's (baseUrl, apiKey, model) form one coherent bundle tied to the org's
   // chosen provider (or the env default if the org didn't set one). They only apply
   // when the call's provider matches — otherwise an agent that overrides the provider
   // would wrongly inherit credentials/endpoint meant for a different backend.
-  const orgIntendedProvider = (org?.provider as Provider) || envProvider
   const orgApplies = provider === orgIntendedProvider
 
   const model =
@@ -78,9 +80,7 @@ async function resolveConfig(org?: OrgLlmRow, agent?: AgentOverride): Promise<Ll
     (provider === envProvider ? env.LLM_DEFAULT_MODEL : '') ||
     DEFAULT_MODEL[provider]
 
-  // baseURL: org override (if it applies), else the env default for OpenAI.
   const tenantBaseUrl = orgApplies ? org?.baseUrl || null : null
-  const baseURL = tenantBaseUrl || (provider === 'openai' ? env.OPENAI_BASE_URL : undefined)
 
   // The org's stored LLM key is encrypted at rest — decrypt it here, in-process,
   // only when it actually applies to this call.
@@ -88,7 +88,11 @@ async function resolveConfig(org?: OrgLlmRow, agent?: AgentOverride): Promise<Ll
     orgApplies && org?.apiKey ? decryptSecret(org.apiKey, org.apiKeyEncrypted) : null
   // A business can choose a provider endpoint, but cannot redirect the host's
   // shared provider credentials. Custom endpoints use the business's own key.
-  const hostEndpoint = provider === 'openai' ? env.OPENAI_BASE_URL || 'https://api.openai.com/v1' : 'https://api.anthropic.com'
+  const hostEndpoint = provider === 'openai' ? env.OPENAI_BASE_URL : env.ANTHROPIC_BASE_URL
+  // An organization key without its own URL stays on the original deployment
+  // endpoint even after an administrator moves the system to another provider.
+  const baseURL = tenantBaseUrl || (orgApiKey ? startupUrls[provider] : hostEndpoint)
+  const guardEgress = !!tenantBaseUrl || (!orgApiKey && (provider === 'openai' ? env.guardOpenAIUrl : env.guardAnthropicUrl))
   const inheritsHostKey = !tenantBaseUrl || tenantBaseUrl.replace(/\/+$/, '') === hostEndpoint.replace(/\/+$/, '')
   const rawApiKey = orgApiKey || (inheritsHostKey ? (provider === 'openai' ? env.OPENAI_API_KEY : env.ANTHROPIC_API_KEY) : '')
   const apiKey = rawApiKey ? normalizeStoredProviderApiKey(rawApiKey) : rawApiKey
@@ -110,6 +114,6 @@ async function resolveConfig(org?: OrgLlmRow, agent?: AgentOverride): Promise<Ll
     model,
     apiKey,
     ...(baseURL ? { baseURL } : {}),
-    ...(tenantBaseUrl ? { guardEgress: true } : {}),
+    ...(guardEgress ? { guardEgress: true } : {}),
   }
 }
